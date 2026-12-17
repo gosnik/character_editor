@@ -20,6 +20,12 @@ const numeric = (id: string, label: string, min = 0, max = 1) => ({ id, label, c
 const groups: Record<string, string[]> = {
   Skin: ['skinTint'], Hair: ['hairTint', 'hairColor', 'beardColor'], Looks: ['tattooInk'], Clothing: ['outfitTint'],
 };
+// Additional poses made from the existing facial units, shared with game exports.
+const extraExpressions = {
+  curious: {"browOuterUpLeft": 0.85, "browOuterUpRight": 0.15, "eyeWideLeft": 0.4, "eyeSquintRight": 0.22, "mouthSmile": 0.26, "jawOpen": 0.08},
+  sleepy: {"eyeBlinkLeft": 0.78, "eyeBlinkRight": 0.78, "browInnerUp": 0.28, "jawOpen": 0.16, "mouthPucker": 0.22},
+  skeptical: {"browDownLeft": 0.62, "browOuterUpRight": 0.72, "eyeSquintLeft": 0.48, "eyeBlinkRight": 0.12, "mouthPress": 0.5, "mouthFrown": 0.2},
+};
 const fields: any[] = [
   {id:'name', label:'Character name', category:'Body', kind:'text'},
   {...numeric('seed','Seed',0,1e9),kind:'integer'},
@@ -32,7 +38,7 @@ const fields: any[] = [
   select('eyebrows','Eyebrows','Face',[...none,...lib.catalog.eyebrows]),
   select('eyelashes','Eyelashes','Face',[...none,...lib.catalog.eyelashes]),
   select('teeth','Teeth','Face',[...none,...lib.catalog.teeth]),
-  select('expression','Expression','Face',EXPRESSIONS.map(id=>item(id))),
+  select('expression','Expression','Face',[...EXPRESSIONS,...Object.keys(extraExpressions)].map(id=>item(id))),
   select('hair','Hair style','Hair',[...none,...lib.catalog.hair,...HAIRSTYLES]),
   select('facialHair','Facial hair','Hair',FACIAL_HAIR.map(id=>item(id,FACIAL_HAIR_LABELS[id]))),
   select('earrings','Earrings','Looks',EARRINGS.map(id=>item(id,EARRING_LABELS[id]))),
@@ -64,7 +70,7 @@ if (command === 'catalog') {
   const missing = Object.keys(DEFAULT_PARAMS).filter(k=>!covered.has(k));
   if (missing.length) throw new Error(`Unmapped customization fields: ${missing.join(', ')}`);
   const schema = {
-    face_shapes:FACE_SHAPES,expression_weights:EXPRESSION_WEIGHTS,reference_commit:'a4947ffdd14acf2ff018cb3568c941595f86d86e', defaults:DEFAULT_PARAMS, fields,
+    face_shapes:FACE_SHAPES,expression_weights:{...EXPRESSION_WEIGHTS,...extraExpressions},reference_commit:'a4947ffdd14acf2ff018cb3568c941595f86d86e', defaults:DEFAULT_PARAMS, fields,
     presets:Object.entries(PRESETS).map(([name,p])=>({name,params:sanitizeParams({...DEFAULT_PARAMS,...p,name})})),
     sliders:lib.catalog.sliders,
     garments:[...GARMENTS.map(({id,label,patterns,color,color2,slot,colorLabels,setOnly})=>({id,label,patterns,color,color2,slot,colorLabels,setOnly})),

@@ -38,7 +38,7 @@ struct Triangle {
     b: Vec3,
     c: Vec3,
     outward: Vec3,
-    clearance: f32,
+    surface: u32,
 }
 
 impl Triangle {
@@ -90,9 +90,41 @@ fn cell(point: Vec3) -> [i32; 3] {
     ]
 }
 
+// Independent panels can share a draw call. Join coincident UV seam
+// vertices before finding components so a texture cut is not a new layer.
+fn panel_order(part: &NativePart) -> Result<Vec<(usize, &[u32])>, String> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut parent: Vec<_> = (0..part.positions.len()).collect();
+    let mut welded = std::collections::HashMap::new();
+    for (i, position) in part.positions.iter().enumerate() {
+        let key = position.map(|v| if v == 0. { 0 } else { v.to_bits() });
+        parent[i] = *welded.entry(key).or_insert(i);
+    }
+    for face in part.indices.chunks_exact(3) {
+        if face.iter().any(|&i| i as usize >= parent.len()) {
+            return Err(format!("{} has an invalid triangle index", part.name));
+        }
+        let first = root(&mut parent, face[0] as usize);
+        for &i in &face[1..] {
+            let other = root(&mut parent, i as usize);
+            parent[other] = first;
+        }
+    }
+    let mut faces: Vec<_> = part.indices.chunks_exact(3)
+        .map(|face| (root(&mut parent, face[0] as usize), face))
+        .collect();
+    faces.sort_by_key(|&(panel, _)| panel);
+    Ok(faces)
+}
+
 fn add_part(
     part: &NativePart,
-    clearance: f32,
     triangles: &mut Vec<Triangle>,
     grid: &mut BTreeMap<[i32; 3], Vec<usize>>,
 ) -> Result<(), String> {
@@ -112,16 +144,15 @@ fn add_part(
     } else {
         Vec3::ZERO
     };
-    for indices in part.indices.chunks_exact(3) {
-        let vertices = [indices[0], indices[1], indices[2]].map(|index| {
-            part.positions
-                .get(index as usize)
-                .copied()
-                .map(Vec3::from)
-                .ok_or_else(|| format!("{} has an invalid triangle index", part.name))
-        });
-        let [a, b, c] = vertices;
-        let (a, b, c) = (a?, b?, c?);
+    let mut previous = None;
+    let mut surface = 0;
+    for (panel, indices) in panel_order(part)? {
+        if previous != Some(panel) {
+            surface = u32::try_from(triangles.len()).map_err(|_| "too many hair collider triangles")?;
+            previous = Some(panel);
+        }
+        let [a, b, c] = [indices[0], indices[1], indices[2]]
+            .map(|i| Vec3::from(part.positions[i as usize]));
         if !a.is_finite() || !b.is_finite() || !c.is_finite() {
             continue;
         }
@@ -141,11 +172,11 @@ fn add_part(
             b,
             c,
             outward,
-            clearance,
+            surface,
         };
         let index = triangles.len();
         triangles.push(triangle);
-        let reach = MAX_HAIR_CORRECTION + clearance;
+        let reach = MAX_HAIR_CORRECTION + HAIR_CLEARANCE;
         let low = cell(a.min(b).min(c) - Vec3::splat(reach));
         let high = cell(a.max(b).max(c) + Vec3::splat(reach));
         // A malformed collider must not allocate an unbounded uniform grid.
@@ -215,7 +246,7 @@ fn add_body_except_scalp(
             },
         );
     if !min_x.is_finite() || !min_z.is_finite() {
-        return add_part(body, HAIR_CLEARANCE, triangles, grid);
+        return add_part(body, triangles, grid);
     }
     // 75 mm in source space covers the crown sample's narrower top while
     // staying well inside shoulder width on normal MakeHuman proportions.
@@ -240,7 +271,7 @@ fn add_body_except_scalp(
         .flatten()
         .copied()
         .collect();
-    add_part(&torso, HAIR_CLEARANCE, triangles, grid)
+    add_part(&torso, triangles, grid)
 }
 
 const HEAD_GRID_REFERENCE_BUDGET: usize = 2_000_000;
@@ -256,7 +287,6 @@ fn current_head_collider(
     current: &[[f32; 3]],
     faces: &[u32],
     regions: &[u8],
-    clearance: f32,
     include_neck: bool,
 ) -> Result<(Vec<Triangle>, BTreeMap<[i32; 3], Vec<usize>>), String> {
     if current.len() != regions.len() || faces.len() % 4 != 0 {
@@ -305,7 +335,7 @@ fn current_head_collider(
                 b,
                 c,
                 outward,
-                clearance,
+                surface: 0,
             });
             let low = cell(a.min(b).min(c) - Vec3::splat(reach));
             let high = cell(a.max(b).max(c) + Vec3::splat(reach));
@@ -363,32 +393,26 @@ fn nearest_violation(
     point: Vec3,
     candidates: &[usize],
     triangles: &[Triangle],
-) -> Option<(Vec3, f32, f32)> {
-    // Choose the actual nearest violating surface.  Ordering by signed plane
-    // distance instead makes a farther triangle on the other side of a thin
-    // head/collar win over the scalp directly under a root, which can pull
-    // rear hair cards through their attachment.
-    let mut nearest = None::<(Vec3, f32, f32, f32)>;
-    for &index in candidates {
-        let triangle = triangles[index];
-        let closest = triangle.closest(point);
-        let distance_squared = point.distance_squared(closest);
-        let signed = (point - closest).dot(triangle.outward);
-        if distance_squared <= (MAX_HAIR_CORRECTION + triangle.clearance).powi(2)
-            && signed < triangle.clearance
-            && nearest.is_none_or(|(_, best_distance_squared, _, _)| {
-                distance_squared < best_distance_squared
-            })
-        {
-            nearest = Some((
-                triangle.outward,
-                distance_squared,
-                signed,
-                triangle.clearance,
-            ));
-        }
-    }
-    nearest.map(|(outward, _, signed, clearance)| (outward, signed, clearance))
+) -> Option<(Vec3, f32)> {
+    // add_part appends triangles in panel order to each cell. Measure the
+    // closest face of each layer *before* testing clearance. Extrapolating
+    // a distant fold's plane past its edge pulls curls away from the coat.
+    // A clear shirt must still allow a separate collar to push a lock out.
+    candidates
+        .chunk_by(|&a, &b| triangles[a].surface == triangles[b].surface)
+        .filter_map(|group| {
+            let (distance, index, delta) = group.iter().map(|&index| {
+                let delta = point - triangles[index].closest(point);
+                (delta.length_squared(), index, delta)
+            }).min_by(|a, b| a.0.total_cmp(&b.0))?;
+            let triangle = triangles[index];
+            let signed = delta.dot(triangle.outward);
+            (distance <= (MAX_HAIR_CORRECTION + HAIR_CLEARANCE).powi(2)
+                && signed < HAIR_CLEARANCE - 0.000_1)
+                .then_some((distance, triangle.outward, signed))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, normal, signed)| (normal, signed))
 }
 
 /// Pushes a hair mesh clear of the lower body and supplied wardrobe mesh.
@@ -404,57 +428,122 @@ pub fn fit_hair_clearance(
     body: &NativePart,
     clothing: &[NativePart],
 ) -> Result<HairFitStats, String> {
-    let mut triangles = Vec::new();
-    let mut grid = BTreeMap::new();
-    add_body_except_scalp(body, &mut triangles, &mut grid)?;
-    for part in clothing {
-        add_part(part, HAIR_CLEARANCE, &mut triangles, &mut grid)?;
-    }
-    let mut stats = HairFitStats::default();
-    for position in &mut hair.positions {
-        let mut point = Vec3::from(*position);
-        if !point.is_finite() {
-            return Err(format!("{} has a non-finite hair vertex", hair.name));
-        }
-        let original = point;
-        for _ in 0..PASSES {
-            let Some(candidates) = grid.get(&cell(point)) else {
-                break;
-            };
-            let Some((outward, signed, clearance)) =
-                nearest_violation(point, candidates, &triangles)
-            else {
-                break;
-            };
-            let needed = clearance - signed;
-            let remaining = (MAX_HAIR_CORRECTION - point.distance(original)).max(0.);
-            if remaining <= 0. {
-                break;
+    HairCollider::new(body, clothing)?.fit(hair, None)
+}
+
+// A sculpt has several independently shaded meshes. Build the spatial
+// index once for this fitting, before mutating any of those meshes.
+pub(crate) struct HairCollider {
+    triangles: Vec<Triangle>,
+    grid: BTreeMap<[i32; 3], Vec<usize>>,
+    collar: Option<(Vec3, Vec3)>,
+}
+
+impl HairCollider {
+    pub(crate) fn new<'a>(
+        body: &NativePart,
+        clothing: impl IntoIterator<Item = &'a NativePart>,
+    ) -> Result<Self, String> {
+        let mut triangles = Vec::new();
+        let mut grid = BTreeMap::new();
+        add_body_except_scalp(body, &mut triangles, &mut grid)?;
+        // A scarf is a hollow loop. Its inward-facing triangles can leave
+        // locks inside the band. Supplement triangle clearance with a tapered
+        // ellipse around the nape for independent head and chest rotation.
+        let mut collar = None;
+        for part in clothing {
+            if let Some((id, section)) = part.name.rsplit_once('_')
+                && crate::native_wardrobe::neckwear::supported(id)
+                && !matches!(id, "neck_bow" | "neck_ribbon")
+            {
+                if section == "0" && !part.positions.is_empty() {
+                    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+                    for &p in &part.positions {
+                        lo = lo.min(Vec3::from(p));
+                        hi = hi.max(Vec3::from(p));
+                    }
+                    let mut center = (lo + hi) * 0.5;
+                    center.y = hi.y - 0.08;
+                    collar = Some((center, (hi - lo) * 0.5));
+                }
             }
-            point += outward * needed.min(remaining);
+            add_part(part, &mut triangles, &mut grid)?;
         }
-        let displacement = point.distance(original);
-        if displacement > 0. {
-            stats.corrected_vertices += 1;
-            stats.max_displacement = stats.max_displacement.max(displacement);
-            *position = point.to_array();
-        }
+        Ok(Self { triangles, grid, collar })
     }
-    for position in &hair.positions {
-        let point = Vec3::from(*position);
-        let Some(candidates) = grid.get(&cell(point)) else {
-            continue;
-        };
-        if candidates.iter().any(|&index| {
-            let triangle = triangles[index];
-            let closest = triangle.closest(point);
-            point.distance_squared(closest) <= (MAX_HAIR_CORRECTION + triangle.clearance).powi(2)
-                && (point - closest).dot(triangle.outward) < triangle.clearance - 0.000_1
-        }) {
-            stats.remaining_violations += 1;
+
+    pub(crate) fn fit(&self, hair: &mut NativePart, braid_front: Option<f32>) -> Result<HairFitStats, String> {
+        let triangles = &self.triangles;
+        let grid = &self.grid;
+        let collar = self.collar;
+        let mut stats = HairFitStats::default();
+        // A folded bow can present a back-facing triangle to the plait.
+        // Once the entire hanging section is in front of the layers, its
+        // signed distance to that triangle must not pull one strand back.
+        let hanging = braid_front.and_then(|front| {
+            let start = hair.material["studioFreeLocks"][0].as_u64()? as usize;
+            hair.name.starts_with("hair:sculpt_sidebraid_").then_some((start, front))
+        });
+        for (index, position) in hair.positions.iter_mut().enumerate() {
+            let mut point = Vec3::from(*position);
+            if !point.is_finite() {
+                return Err(format!("{} has a non-finite hair vertex", hair.name));
+            }
+            if let Some((start, front)) = hanging
+                && index >= start && hair.uvs[index][1] >= crate::native_locks::BRAID_DROP
+                && point.z >= front + HAIR_CLEARANCE
+            {
+                continue;
+            }
+            let original = point;
+            let mut check_final = false;
+            for _ in 0..PASSES {
+                check_final = false;
+                let Some(candidates) = grid.get(&cell(point)) else {
+                    break;
+                };
+                let Some((outward, signed)) =
+                    nearest_violation(point, candidates, triangles)
+                else {
+                    break;
+                };
+                let needed = HAIR_CLEARANCE - signed;
+                check_final = true;
+                let remaining = (MAX_HAIR_CORRECTION - point.distance(original)).max(0.);
+                if remaining <= 0. {
+                    break;
+                }
+                point += outward * needed.min(remaining);
+            }
+            if let Some((center, radius)) = collar {
+                let delta = point - center;
+                let fade = (1. - (delta.y.abs() - 0.26).max(0.) / 0.55).clamp(0., 1.);
+                let radial = Vec3::new(delta.x, 0., delta.z);
+                let extent = Vec3::new(radius.x + 0.29, 1., radius.z + 0.29);
+                let distance = (radial / extent).length();
+                if distance > 0. && distance < 1. && fade > 0. {
+                    check_final = true;
+                    let out = radial * (distance.recip() - 1.) * fade;
+                    point = original + (point - original + out).clamp_length_max(MAX_HAIR_CORRECTION);
+                }
+            }
+            let displacement = point.distance(original);
+            if displacement > 0. {
+                stats.corrected_vertices += 1;
+                stats.max_displacement = stats.max_displacement.max(displacement);
+                *position = point.to_array();
+            }
+            // A settled vertex was already checked at its final position.
+            // Only resample after a capped pass or the scarf adjustment.
+            if check_final
+                && let Some(candidates) = grid.get(&cell(point))
+                && nearest_violation(point, candidates, triangles).is_some()
+            {
+                stats.remaining_violations += 1;
+            }
         }
+        Ok(stats)
     }
-    Ok(stats)
 }
 
 fn quad_normals(points: &[[f32; 3]], faces: &[u32]) -> Result<Vec<Vec3>, String> {
@@ -536,7 +625,6 @@ fn fit_custom_head_surface_clearance(
         current,
         faces,
         regions,
-        clearance,
         garment.head_neck_clearance()?,
     )?;
     let neutral_normals = quad_normals(neutral, faces)?;
@@ -636,7 +724,6 @@ fn fit_coherent_outer_cap(
         current,
         faces,
         regions,
-        clearance,
         garment.head_neck_clearance()?,
     )?;
     let originals: Vec<Vec3> = hair.positions.iter().copied().map(Vec3::from).collect();
@@ -705,6 +792,41 @@ fn fit_coherent_outer_cap(
     let sample = |point: Vec3| -> Option<(Vec3, f32)> {
         nearest_surface(point, grid.get(&cell(point))?, &triangles)
     };
+    // A loose imported cap can already be well outside every collision
+    // plane. Seat it first, then enforce the normal clearance as usual.
+    // Estimate the vertical play from upward-facing crown samples. Ignore
+    // sparse outliers such as a single buried strand and leave the hanging
+    // ends near the shoulders in place. HM08 vertex 881 is the skull apex.
+    if let Some(&[_, top, _]) = current.get(881) {
+        let mut room: Vec<f32> = nodes.iter().filter_map(|node| {
+            if node.point.y < top - 1.2 { return None; }
+            let (normal, distance) = sample(node.point)?;
+            (normal.y > 0.45).then(|| (distance - clearance) / normal.y)
+        }).collect();
+        if room.len() >= 12 {
+            let rank = room.len() / 20;
+            let available = *room.select_nth_unstable_by(rank, f32::total_cmp).1;
+            // On snug shells the lining can already wrap the sockets.
+            // Reserve the extra travel for caps with ample vertical play.
+            let loose = fade((available - 0.24) / 0.06);
+            let drop = available.clamp(0., 0.20) + 0.10 * loose;
+            // The brow end of a shell can still stand high when a few
+            // crown samples have seated. Roll the front down around the
+            // skull, leaving the back and hanging lengths undisturbed.
+            let forehead = current.get(237).zip(current.get(962)).map(|(front, back)| {
+                ((front[2] + back[2]) * 0.5, (front[2] - back[2]) * 0.5)
+            });
+            for node in &mut nodes {
+                let t = ((node.point.y - top + 2.65) / 1.45).clamp(0., 1.);
+                let mut down = drop;
+                if let Some((center, radius)) = forehead.filter(|(_, r)| *r > 0.) {
+                    let front = ((node.point.z - center) / radius).clamp(0., 1.);
+                    down += 0.12 * loose * radius * front * front;
+                }
+                node.displacement.y = -down.min(MAX_HAIR_CORRECTION) * t * t * (3. - 2. * t);
+            }
+        }
+    }
     // Start with only a few thousand shared control points, rather than
     // projecting every dense mesh vertex independently.
     for _ in 0..4 {
@@ -724,7 +846,8 @@ fn fit_coherent_outer_cap(
     // Enforce actual surface samples through the shared field. Clear nearby
     // vertices receive the same smoothly interpolated displacement; applying
     // this only to violating vertices would recreate a discontinuous edge.
-    for _ in 0..3 {
+    let mut converged = false;
+    for _ in 0..4 {
         let mut requests = vec![(Vec3::ZERO, 0.); nodes.len()];
         let mut remaining = 0;
         for (&original, row) in originals.iter().zip(&controls) {
@@ -741,6 +864,7 @@ fn fit_coherent_outer_cap(
             }
         }
         if remaining == 0 {
+            converged = true;
             break;
         }
         for (node, (sum, weight)) in nodes.iter_mut().zip(requests) {
@@ -764,10 +888,10 @@ fn fit_coherent_outer_cap(
             stats.max_displacement = stats.max_displacement.max(delta.length());
         }
         *position = point.to_array();
-        if let Some((_, signed)) = sample(point) {
-            if signed < clearance - 0.000_1 {
-                stats.remaining_violations += 1;
-            }
+        if !converged && let Some((_, signed)) = sample(point)
+            && signed < clearance - 0.000_1
+        {
+            stats.remaining_violations += 1;
         }
     }
     Ok(stats)
@@ -873,6 +997,150 @@ pub fn fit_custom_head_clearance(
         }
     }
     Ok(stats)
+}
+
+fn fade(t: f32) -> f32 {
+    let a = t.clamp(0., 1.);
+    a * a * (3. - 2. * a)
+}
+
+/// Sweep the parted fringe around the outer arch before headwear tucks
+/// it in. Use the fitted brow span so the same cut works on young faces.
+/// Preserve the centre part, scalp lining, crest and ends below the ears.
+pub(crate) fn sweep_parted_locks(parts: &mut [NativePart], style: &str) {
+    let Some(brows) = parts.iter().find(|p| p.name == "Eyebrows") else { return };
+    let (span, top) = brows.positions.iter().fold(
+        (0_f32, f32::NEG_INFINITY),
+        |(span, top), &[x, y, _]| (span.max(x.abs()), top.max(y)),
+    );
+    if span <= 0. || !top.is_finite() { return; }
+    let prefix = format!("hair:sculpt_{style}_");
+    for part in parts {
+        if !part.name.starts_with(&prefix) || part.name.ends_with("_0") {
+            continue;
+        }
+        for [x, y, z] in &mut part.positions {
+            let h = (*y - top) / span;
+            let weight = fade((x.abs() / span - 0.13) / 0.46)
+                * fade((h + 1.36) / 0.76)
+                * fade((0.60 - h) / 0.62)
+                * fade((*z / span + 0.25) / 0.66);
+            if weight > 0. {
+                let (sn, cs) = (x.signum() * 0.345 * weight).sin_cos();
+                (*x, *z) = (*x * cs + *z * sn, *z * cs - *x * sn);
+            }
+        }
+    }
+}
+
+/// A fringe crossing the outer eye needs to stay in front of the lashes.
+/// Use both endpoints of the linear blink, including the lower, more
+/// forward closed lash. The pre-lid builder uses decimetres, exports metres.
+pub(crate) fn clear_lashes(parts: &mut [NativePart], blink: &[[f32; 3]], dm: f32) {
+    let Some(lashes) = parts.iter().find(|p| p.name == "Eyelashes") else { return };
+    let mut edge = Vec3::splat(f32::NEG_INFINITY);
+    let mut low = f32::INFINITY;
+    for (i, &pos) in lashes.positions.iter().enumerate() {
+        let open = Vec3::from_array(pos);
+        let closed = open + Vec3::from_array(blink.get(i).copied().unwrap_or_default());
+        for p in [open, closed] {
+            edge = edge.max(Vec3::new(p.x.abs(), p.y, p.z));
+            low = low.min(p.y);
+        }
+    }
+    if !edge.is_finite() { return; }
+    for part in parts {
+        if part.name != "Hair" && !part.name.starts_with("hair:sculpt_bob_") {
+            continue;
+        }
+        for [x, y, z] in &mut part.positions {
+            let dx = (x.abs() - edge.x) / dm;
+            let dy = (low - *y).max(*y - edge.y) / dm;
+            let gap = (edge.z - *z) / dm + 0.050;
+            if dx < 0.30 && dy < 0.33 && (0.0..0.68).contains(&gap) {
+                let weight = fade((0.30 - dx) / 0.24) * fade((0.33 - dy) / 0.23)
+                    * fade((0.68 - gap) / 0.32);
+                *z += gap * weight * dm;
+            }
+        }
+    }
+}
+
+/// The two layered imports include large interior triangles spanning the
+/// sockets. Use their longest edge to isolate those faces from the dense
+/// outer locks. Work once per vertex so shared corners cannot accumulate
+/// displacement. The authored cap and its fitting budget stay independent.
+fn recess_inner_faces(part: &mut NativePart, center: Vec3, radius: Vec3, limit: f32) {
+    let mut span = vec![0_f32; part.positions.len()];
+    for triangle in part.indices.chunks_exact(3) {
+        let [i, j, k] = [triangle[0], triangle[1], triangle[2]].map(|i| i as usize);
+        let [a, b, c] = [i, j, k].map(|i| Vec3::from_array(part.positions[i]));
+        let length = a.distance_squared(b).max(b.distance_squared(c)).max(c.distance_squared(a));
+        for index in [i, j, k] {
+            span[index] = span[index].max(length);
+        }
+    }
+    let travel = (1.31 * radius.z).min(limit);
+    for ([x, y, z], edge) in part.positions.iter_mut().zip(span) {
+        let inner = fade((edge.sqrt() / radius.x - 0.38) / 0.20);
+        if inner == 0. {
+            continue;
+        }
+        let side = x.abs() / radius.x;
+        let height = (*y - center.y).abs() / radius.y;
+        let depth = (*z - center.z) / radius.z;
+        let weight = fade((1.65 - side) / 0.36)
+            * fade((2.1 - height) / 0.78)
+            * fade((1.15 - depth) / 0.68)
+            * fade((depth + 2.75) / 1.3);
+        *z -= travel * weight * inner;
+    }
+}
+
+/// Fit against the final cartoon eye envelope after lid shaping (metres).
+/// Only the side locks and shells that wrap into the socket need this pass.
+/// Leave the crown and front fringe alone, including their skinning weights.
+pub(crate) fn clear_sockets(parts: &mut [NativePart]) {
+    let Some(eyes) = parts.iter().find(|p| p.name == "Eyes") else { return };
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for &pos in &eyes.positions {
+        let v = Vec3::from_array(pos);
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    let center = (lo + hi) * 0.5;
+    let radius = (hi - lo) * 0.5;
+    if !radius.is_finite() || radius.min_element() <= 0. {
+        return;
+    }
+    for part in parts {
+        match part.name.as_str() {
+            "custom:h002-c1-hair" | "custom:h030-c1-hair" => {
+                let limit = if part.name == "custom:h002-c1-hair" { 0.035 } else { 0.050 };
+                recess_inner_faces(part, center, radius, limit);
+                continue;
+            }
+            "Hair" => {}
+            name if name.starts_with("hair:sculpt_") && !name.ends_with("_0") => {}
+            _ => continue,
+        }
+        let margin = if part.material["studioFreeLocks"].is_array() { 1.16 } else { 1.10 };
+        for [x, y, z] in &mut part.positions {
+            let side = x.abs() / radius.x;
+            let height = (*y - center.y).abs() / radius.y;
+            let depth = (*z - center.z) / radius.z;
+            // Ease the temple out laterally without raising the hairline.
+            let weight = fade((side - 0.42) / 0.26)
+                * fade((1.32 - side) / 0.21)
+                * fade((1.60 - height) / 0.65)
+                * fade((1.45 - depth.abs()) / 0.65);
+            // Reserve travel for free ends. Keep a gradient through the
+            // cross-section so the inner curl retains some thickness.
+            let shift = ((margin - side) * 0.82).clamp(0., 0.245);
+            *x += x.signum() * weight * radius.x * shift;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1229,9 +1497,9 @@ mod tests {
         faces.extend([3, 4, 5, 6]);
         regions.extend([0, 0, 1, 1]);
         let (default_triangles, _) =
-            current_head_collider(&body, &faces, &regions, 0.01, false).unwrap();
+            current_head_collider(&body, &faces, &regions, false).unwrap();
         let (neck_triangles, _) =
-            current_head_collider(&body, &faces, &regions, 0.01, true).unwrap();
+            current_head_collider(&body, &faces, &regions, true).unwrap();
         assert_eq!(default_triangles.len(), 1);
         assert_eq!(neck_triangles.len(), 3);
         let point = Vec3::new(0.2, 0.2, 0.15);
@@ -1426,6 +1694,45 @@ mod tests {
             HairFitStats::default()
         );
         assert_eq!(hair.positions, vec![[0., -0.1, 0.8]]);
+    }
+
+    #[test]
+    fn a_clear_lock_above_a_fold_is_not_pushed_by_its_vertical_return() {
+        let body = part("Body", vec![], vec![]);
+        let coat = part("coat", vec![
+            [-0.8, 0., -0.5], [0.2, 0., 0.5], [0.2, 0., -0.5], [0.2, -0.5, 0.],
+        ], vec![0, 1, 2, 2, 1, 3]);
+        // The lock is 15 mm above the top face. It lies behind the
+        // vertical return's plane but entirely above the finite return.
+        let mut hair = part("Hair", vec![[0., 0.15, -0.4]], vec![]);
+        let stats = fit_hair_clearance(&mut hair, &body, &[coat]).unwrap();
+        assert_eq!(stats, HairFitStats::default());
+        assert_eq!(hair.positions, [[0., 0.15, -0.4]]);
+    }
+
+    #[test]
+    fn a_clear_inner_layer_cannot_hide_penetration_of_an_outer_layer() {
+        let body = part("Body", vec![], vec![]);
+        let plane = |y| part("layer", vec![[-1., y, 0.], [0., y, 2.], [1., y, 0.]], vec![0, 1, 2]);
+        for layers in [[plane(0.), plane(0.33)], [plane(0.33), plane(0.)]] {
+            let mut hair = part("Hair", vec![[0., 0.14, 0.8]], vec![]);
+            let stats = fit_hair_clearance(&mut hair, &body, &layers).unwrap();
+            assert_eq!(stats.remaining_violations, 0);
+            assert!((hair.positions[0][1] - 0.33 - HAIR_CLEARANCE).abs() < 0.0001);
+        }
+    }
+
+    #[test]
+    fn disconnected_panels_in_one_mesh_remain_independent() {
+        let body = part("Body", vec![], vec![]);
+        // A low third panel sets the mesh centre below both upper panels.
+        let panels = part("coat", [0., 0.33, -1.].into_iter()
+            .flat_map(|y| [[-1., y, 0.], [0., y, 2.], [1., y, 0.]])
+            .collect(), (0..9).collect());
+        let mut hair = part("Hair", vec![[0., 0.14, 0.8]], vec![]);
+        let stats = fit_hair_clearance(&mut hair, &body, &[panels]).unwrap();
+        assert_eq!(stats.remaining_violations, 0);
+        assert!((hair.positions[0][1] - 0.33 - HAIR_CLEARANCE).abs() < 0.0001);
     }
 
     #[test]

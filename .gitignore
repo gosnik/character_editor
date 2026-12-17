@@ -8,3 +8,6 @@ __pycache__/
 /vendor/ara/vendor/
 /generated/
 *.lock
+
+# Local test output
+/native_face-test.log

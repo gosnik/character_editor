@@ -218,6 +218,65 @@ pub(crate) fn native_ui(
             }
             ui.separator();
             ui.horizontal_wrapped(|ui|{for c in ["Body","Skin","Face","Hair","Looks","Clothing","Props","Rig","Details","MPFB"]{ui.selectable_value(&mut state.category,c.into(),c);}});ui.separator();
+            if state.category == "Hair" && recipe.cartoon.enabled && matches!(recipe.params["studioHair"].as_str(), Some("cascade" | "barrel")) {
+                let mut tuck = recipe.params["studioHairTuck"] == true;
+                if ui.checkbox(&mut tuck, "Tuck curls behind ears").changed() {
+                    recipe.params["studioHairTuck"] = json!(tuck);
+                }
+            }
+            if state.category=="Face" && recipe.cartoon.enabled {
+                ui.heading("Complexion");
+                if recipe.params["eyebrows"] != "none" {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Brow colour");
+                        let mut colour = crate::ara::rgb(recipe.params["studioBrowColour"].as_str().unwrap_or("#382418")).map(|v|(255.*v) as u8);
+                        if ui.color_edit_button_srgb(&mut colour).changed() {
+                            recipe.params["studioBrowColour"] = json!(format!("#{:02x}{:02x}{:02x}",colour[0],colour[1],colour[2]));
+                        }
+                        if ui.button("Original").clicked() {
+                            recipe.params["studioBrowColour"] = json!(null);
+                        }
+                    });
+                    for &(title, key, options) in crate::native_cartoon::BROW_OPTIONS {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(title);
+                            for &(label, value) in options {
+                                let current = recipe.params[key].as_str().unwrap_or(options[0].1);
+                                if ui.selectable_label(current == value, label).clicked() {
+                                    recipe.params[key] = json!(value);
+                                }
+                            }
+                        });
+                    }
+                }
+                for &(title, key, choices) in crate::native_cartoon::COMPLEXION {
+                    if !crate::native_cartoon::show_complexion_control(&recipe.params, key) {
+                        continue;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(title);
+                        for &(label, option) in choices {
+                            let selected = recipe.params[key].as_str().unwrap_or(choices[0].1);
+                            if ui.selectable_label(selected == option, label).clicked() {
+                                recipe.params[key] = json!(option);
+                            }
+                        }
+                    });
+                }
+                ui.heading("Eyes");
+                for &(title, key, choices) in crate::native_cartoon::EYE_OPTIONS {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(title);
+                        for &(label, option) in choices {
+                            let selected = recipe.params[key].as_str().unwrap_or(choices[0].1);
+                            if ui.selectable_label(selected == option, label).clicked() {
+                                recipe.params[key] = json!(option);
+                            }
+                        }
+                    });
+                }
+                ui.separator();
+            }
             if state.category=="Details"{
                 ui.add(egui::TextEdit::singleline(&mut state.search).hint_text("Search detail controls"));
                 if ui.button("Reset detail morphs").clicked(){recipe.params["modifiers"]=json!({});}
@@ -364,15 +423,26 @@ pub(crate) fn native_ui(
                     }
                 }
                 let outfit_before=recipe.params["outfit"].clone();
+                let pieces_before=["top","bottom","jacket"].map(|key|recipe.params[key].clone());
                 let hair_before=recipe.params["hair"].clone();
                 let beard_before=recipe.params["facialHair"].clone();
                 for field in schema["fields"].as_array().unwrap(){if field["category"].as_str()!=Some(&state.category){continue;}draw_field(ui,&mut recipe.params,field);}
                 if state.category=="Hair"&&recipe.params["hair"]!=hair_before{recipe.remove_custom_garment_slot(&GarmentSlot::Hair);}
                 if state.category=="Hair"&&recipe.params["facialHair"]!=beard_before{recipe.remove_custom_garment_slot(&GarmentSlot::Beard);}
+                if recipe.params["outfit"] == outfit_before
+                    && ["top","bottom","jacket"].iter().zip(&pieces_before).any(|(&key, old)|recipe.params[key]!=*old)
+                    && schema["outfit_sets"].as_array().unwrap().iter().any(|s|s["paired"]==true && s["id"]==outfit_before) {
+                    recipe.params["outfit"]=json!("none");
+                }
                 if recipe.params["outfit"]!=outfit_before{
                     if let Some(set)=schema["outfit_sets"].as_array().unwrap().iter().find(|s|s["id"]==recipe.params["outfit"]){
                         for key in ["shoes","carry","hat"]{if set[key].is_string(){recipe.params[key]=set[key].clone();}}
-                        recipe.params["accessories"]=set["accessories"].clone();
+                        if set["paired"]==true {
+                            if let Err(error) = recipe.wear_pair(set) {
+                                recipe.params["outfit"] = outfit_before;
+                                state.status = error;
+                            }
+                        } else {recipe.params["accessories"]=set["accessories"].clone();}
                     }
                 }
                 if state.category=="Clothing"||state.category=="Props"{
@@ -383,7 +453,56 @@ pub(crate) fn native_ui(
                         if !(worn||in_set){continue;}
                         egui::CollapsingHeader::new(garment["label"].as_str().unwrap_or(id)).id_salt(id).show(ui,|ui|{
                             if recipe.params["garmentStyles"][id].is_null(){recipe.params["garmentStyles"][id]=json!({});}
-                            for (key,label) in [("color","Color"),("color2","Accent")]{let default=garment[key].as_str().unwrap_or("#777777");let val=recipe.params["garmentStyles"][id][key].as_str().unwrap_or(default).to_owned();let mut value=crate::ara::rgb(&val).map(|v|(v*255.) as u8);ui.horizontal(|ui|{ui.label(label);if ui.color_edit_button_srgb(&mut value).changed(){recipe.params["garmentStyles"][id][key]=json!(format!("#{:02x}{:02x}{:02x}",value[0],value[1],value[2]));}});}
+                            let secondary = if garment["shirtLayer"] == true { "Shirt colour" } else { "Accent" };
+                            for (key,label) in [("color","Color"),("color2",secondary)]{let default=garment[key].as_str().unwrap_or("#777777");let val=recipe.params["garmentStyles"][id][key].as_str().unwrap_or(default).to_owned();let mut value=crate::ara::rgb(&val).map(|v|(v*255.) as u8);ui.horizontal(|ui|{ui.label(label);if ui.color_edit_button_srgb(&mut value).changed(){recipe.params["garmentStyles"][id][key]=json!(format!("#{:02x}{:02x}{:02x}",value[0],value[1],value[2]));}});}
+                            if garment["shirtCuts"].is_array() {
+                                let style = &mut recipe.params["garmentStyles"][id];
+                                for (field, choices, label) in [
+                                    ("shirtCut", "shirtCuts", "Shirt cut"),
+                                    ("shirtPattern", "shirtPatterns", "Shirt fabric"),
+                                ] {
+                                    let mut selected = style[field].as_str().or_else(|| garment[field].as_str())
+                                        .unwrap_or_default().to_owned();
+                                    ui.label(label);
+                                    egui::ComboBox::from_id_salt((id, field)).selected_text(&selected)
+                                        .show_ui(ui, |ui| {
+                                            for option in garment[choices].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+                                                if ui.selectable_value(&mut selected, option.to_owned(), option).changed() {
+                                                    style[field] = json!(option);
+                                                }
+                                            }
+                                        });
+                                }
+                                let pattern = style["shirtPattern"].as_str().or_else(|| garment["shirtPattern"].as_str());
+                                if !matches!(pattern, Some("solid" | "linen")) {
+                                    let accent = style["shirtAccent"].as_str().or_else(|| garment["shirtAccent"].as_str()).unwrap_or("#263349");
+                                    let mut dye = crate::ara::rgb(accent).map(|v| (v * 255.) as u8);
+                                    ui.horizontal(|ui| {
+                                        ui.label("Shirt accent");
+                                        if ui.color_edit_button_srgb(&mut dye).changed() {
+                                            style["shirtAccent"] = json!(format!("#{:02x}{:02x}{:02x}", dye[0], dye[1], dye[2]));
+                                        }
+                                    });
+                                }
+                            }
+                            if crate::native_tailoring::supported(id) {
+                                let style = &mut recipe.params["garmentStyles"][id];
+                                let mut finish = style["finish"].as_str().unwrap_or("plain").to_owned();
+                                egui::ComboBox::from_id_salt((id,"finish")).selected_text(&finish).show_ui(ui,|ui|{
+                                    for name in ["plain","tailored","contrast"] {
+                                        if ui.selectable_value(&mut finish,name.to_owned(),name).changed() {
+                                            style["finish"]=json!(name);
+                                        }
+                                    }
+                                });
+                                let mut trim=crate::ara::rgb(style["trimColor"].as_str().unwrap_or("#e7cf9d")).map(|v|(v*255.) as u8);
+                                ui.horizontal(|ui|{
+                                    ui.label("Trim");
+                                    if ui.color_edit_button_srgb(&mut trim).changed() {
+                                        style["trimColor"]=json!(format!("#{:02x}{:02x}{:02x}",trim[0],trim[1],trim[2]));
+                                    }
+                                });
+                            }
                             let mut pattern=recipe.params["garmentStyles"][id]["pattern"].as_str().or_else(||garment["patterns"][0].as_str()).unwrap_or("solid").to_owned();
                             egui::ComboBox::from_id_salt((id,"fabric")).selected_text(&pattern).show_ui(ui,|ui|{if let Some(patterns)=garment["patterns"].as_array(){for p in patterns{let v=p.as_str().unwrap();ui.selectable_value(&mut pattern,v.into(),v);}}});
                             recipe.params["garmentStyles"][id]["pattern"]=json!(pattern);

@@ -83,8 +83,66 @@ pub struct CustomTarget {
     pub deltas: Vec<(usize, [f32; 3])>,
 }
 pub fn native_catalog() -> Value {
-    serde_json::from_str(include_str!("../assets/native/editor_catalog.json"))
-        .expect("bundled customization schema")
+    let mut catalog = serde_json::from_str(include_str!("../assets/native/editor_catalog.json"))
+        .expect("bundled customization schema");
+    crate::native_wardrobe::register_cuts(&mut catalog);
+    // Keep resting smiles below the full grin so speech and laughter
+    // still have room to move. The two eyes share the same blink travel.
+    for (id, label, smile, wide, squint, inner, left, right) in [
+        ("eager", "Eager", 0.43, 0.10, 0.0, 0.10, 0.35, 0.12),
+        ("amiable", "Friendly", 0.62, 0.0, 0.18, 0.20, 0.16, 0.16),
+        ("poised", "Poised", 0.34, 0.0, 0.10, 0.04, 0.12, 0.28),
+        ("fond", "Fond", 0.52, 0.0, 0.14, 0.42, 0.06, 0.06),
+        ("beaming", "Beaming", 0.84, 0.26, 0.06, 0.65, 0.13, 0.21),
+    ] {
+        catalog["expression_weights"][id] = json!({
+            "mouthSmile": smile, "eyeWideLeft": wide, "eyeWideRight": wide,
+            "eyeSquintLeft": squint, "eyeSquintRight": squint,
+            "eyeBlinkLeft": squint * 0.35, "eyeBlinkRight": squint * 0.35,
+            "browInnerUp": inner, "browOuterUpLeft": left, "browOuterUpRight": right,
+        });
+        if id == "beaming" {
+            // Reveal the upper teeth without dropping the jaw into a laugh.
+            catalog["expression_weights"][id]["jawOpen"] = json!(0.19);
+            catalog["expression_weights"][id]["mouthUpperUp"] = json!(0.30);
+        }
+        let field = catalog["fields"].as_array_mut().unwrap().iter_mut()
+            .find(|f| f["id"] == "expression").unwrap();
+        field["choices"].as_array_mut().unwrap().push(json!({"id": id, "name": label}));
+    }
+    // Optional controls keep saved recipes valid when they predate the
+    // portrait editor. The CLI uses defaults to recognise editable keys.
+    for &(_, key, options) in crate::native_cartoon::COMPLEXION {
+        catalog["defaults"][key] = json!(options[0].1);
+    }
+    for &(_, key, options) in crate::native_cartoon::EYE_OPTIONS {
+        catalog["defaults"][key] = json!(options[0].1);
+    }
+    catalog["defaults"]["studioFace"] = json!(false);
+    for &(_, key, options) in crate::native_cartoon::BROW_OPTIONS {
+        catalog["defaults"][key] = json!(options[0].1);
+    }
+    catalog["defaults"]["studioBrowColour"] = Value::Null;
+    catalog["defaults"]["studioHairFinish"] = json!("natural");
+    catalog["defaults"]["studioBeardFinish"] = json!("natural");
+    catalog["defaults"]["studioGrowth"] = json!("natural");
+    catalog["defaults"]["studioHair"] = Value::Null;
+    catalog["defaults"]["studioHairVolume"] = json!("natural");
+    catalog["defaults"]["studioHairRibbon"] = json!("none");
+    catalog["defaults"]["studioRibbonColor"] = json!("#b63449");
+    catalog["defaults"]["studioHairMotion"] = json!("natural");
+    catalog["defaults"]["studioHairMirror"] = json!(false);
+    catalog["defaults"]["studioHairTuck"] = json!(false);
+    catalog["defaults"]["studioBeard"] = json!("none");
+    catalog["defaults"]["studioMoustache"] = json!("none");
+    catalog["defaults"]["studioBeardLength"] = json!("regular");
+    catalog["defaults"]["studioSideburns"] = json!("blended");
+    catalog["defaults"]["studioMoustacheFullness"] = json!("natural");
+    catalog["fibreFinishes"] = json!(crate::native_cartoon::FIBRE_FINISHES);
+    catalog["sculptedHair"] = json!(crate::native_locks::STYLES);
+    catalog["complexion"] = json!(crate::native_cartoon::COMPLEXION);
+    catalog["eyeOptions"] = json!(crate::native_cartoon::EYE_OPTIONS);
+    catalog
 }
 /// Control metadata plus animation libraries installed in this asset directory.
 pub fn native_catalog_with_assets(root: &std::path::Path) -> Value {
@@ -99,6 +157,29 @@ pub fn native_catalog_with_assets(root: &std::path::Path) -> Value {
     catalog
 }
 impl AraRecipe {
+    /// Apply a catalog pair as editable separates without replacing footwear or extras.
+    pub fn wear_pair(&mut self, set: &Value) -> Result<(), String> {
+        use crate::wardrobe_assets::GarmentSlot;
+        if set["paired"] != true || ["id", "top", "bottom"].iter().any(|&key| {
+            !set[key].as_str().is_some_and(|id| !matches!(id, "" | "none"))
+        }) {
+            return Err("Invalid paired outfit".into());
+        }
+        for slot in [GarmentSlot::Top, GarmentSlot::Bottom, GarmentSlot::Jacket] {
+            self.remove_custom_garment_slot(&slot);
+        }
+        self.params["outfit"] = set["id"].clone();
+        self.params["jacket"] = json!("none");
+        for key in ["top", "bottom"] {
+            let id = set[key].as_str().expect("paired set has two garment IDs");
+            self.params[key] = json!(id);
+            if self.params["garmentStyles"][id]["finish"].is_null() {
+                self.params["garmentStyles"][id]["finish"] = json!("tailored");
+            }
+        }
+        Ok(())
+    }
+
     fn clear_builtin_garment_conflict(&mut self, slot: &crate::wardrobe_assets::GarmentSlot) {
         if !matches!(
             slot,
@@ -226,6 +307,69 @@ impl AraRecipe {
             .params
             .as_object()
             .ok_or("customization parameters must be an object")?;
+        for &(_, key, choices) in crate::native_cartoon::COMPLEXION {
+            if let Some(value) = params.get(key).filter(|v| !v.is_null())
+                && !choices.iter().any(|&(_, option)| value == option)
+            {
+                return Err(format!("invalid customization: {key}"));
+            }
+        }
+        for &(_, key, choices) in crate::native_cartoon::EYE_OPTIONS {
+            if let Some(value) = params.get(key).filter(|v| !v.is_null())
+                && !choices.iter().any(|&(_, option)| value == option)
+            {
+                return Err(format!("invalid customization: {key}"));
+            }
+        }
+        for key in ["studioHairFinish", "studioBeardFinish"] {
+            if let Some(value) = params.get(key).filter(|v| !v.is_null())
+                && !crate::native_cartoon::FIBRE_FINISHES.iter().any(|&(_, option)| value == option) {
+                return Err(format!("invalid customization: {key}"));
+            }
+        }
+        if let Some(value) = params.get("studioHair").filter(|v| !v.is_null())
+            && !crate::native_locks::STYLES.iter().any(|&(id, _)| value == id) {
+            return Err("invalid customization: studioHair".into());
+        }
+        if let Some(v) = params.get("studioRibbonColor").filter(|v| !v.is_null())
+            && !valid_color(v.as_str().unwrap_or("")) {
+            return Err("invalid customization: studioRibbonColor".into());
+        }
+        for key in ["studioHairMirror", "studioHairTuck"] {
+            if params.get(key).is_some_and(|v| !v.is_null() && !v.is_boolean()) {
+                return Err(format!("invalid customization: {key}"));
+            }
+        }
+        for (key, choices) in [
+            ("studioGrowth", &["preschool", "school", "junior", "natural"][..]),
+            ("studioHairVolume", &["sleek","natural","full"][..]),
+            ("studioHairRibbon", &["none","bow","scarf"]),
+            ("studioHairMotion", &["still","soft","natural"]),
+            ("studioBeard", &["none","crop","round","full","taper","goatee","fork","box","balbo"]),
+            ("studioMoustache", &["none","fine","chevron","sweep","curl","walrus","english","horseshoe","wing"]),
+            ("studioBeardLength", &["short","regular","long"]),
+            ("studioSideburns", &["fine","blended","broad"]),
+            ("studioMoustacheFullness", &["fine","natural","full"]),
+        ] {
+            if let Some(value) = params.get(key).filter(|v| !v.is_null())
+                && !choices.iter().any(|&option| value == option) {
+                return Err(format!("invalid customization: {key}"));
+            }
+        }
+        if params.get("studioFace").is_some_and(|v| !v.is_boolean()) {
+            return Err("invalid customization: studioFace".into());
+        }
+        for &(_, key, options) in crate::native_cartoon::BROW_OPTIONS {
+            if let Some(v) = params.get(key).filter(|v| !v.is_null())
+                && !options.iter().any(|&(_, value)| v == value)
+            {
+                return Err(format!("invalid customization: {key}"));
+            }
+        }
+        if let Some(v) = params.get("studioBrowColour").filter(|v| !v.is_null())
+            && !v.as_str().is_some_and(valid_color) {
+            return Err("invalid customization: studioBrowColour".into());
+        }
         for field in schema["fields"].as_array().unwrap() {
             let id = field["id"].as_str().unwrap();
             let value = params
@@ -420,10 +564,30 @@ mod tests {
         }
     }
     #[test]
+    fn invalid_pair_leaves_the_recipe_unchanged() {
+        let mut recipe = AraRecipe::default();
+        let before = recipe.clone();
+        let missing_bottom = json!({"paired":true,"id":"invalid","top":"crew_tee"});
+        assert!(recipe.wear_pair(&missing_bottom).is_err());
+        assert_eq!(recipe, before);
+    }
+
+    #[test]
     fn malformed_customizations_rejected() {
         let mut r = AraRecipe::default();
         r.params["height"] = json!(50);
         assert!(r.validate().is_err());
+    }
+    #[test]
+    fn eye_appearance_defaults_and_choices_validate() {
+        let mut recipe = AraRecipe::default();
+        for &(_, key, choices) in crate::native_cartoon::EYE_OPTIONS {
+            assert_eq!(recipe.params[key], choices[0].1);
+            recipe.params[key] = json!(choices[1].1);
+        }
+        recipe.validate().unwrap();
+        recipe.params["studioPupil"] = json!("round");
+        assert!(recipe.validate().is_err());
     }
     #[test]
     fn cartoon_settings_default_and_bounds_validate() {

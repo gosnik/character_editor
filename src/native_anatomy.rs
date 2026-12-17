@@ -221,8 +221,11 @@ fn body_tris(
     }
     Ok(out)
 }
-fn showing(lib: &NativeLibrary, coords: &[[f32; 3]], proxy: &Pack) -> Result<bool, String> {
-    let teeth = fit_proxy(proxy, coords)?;
+fn showing(lib: &NativeLibrary, coords: &[[f32; 3]], proxy: &Pack, drop: f32) -> Result<bool, String> {
+    let mut teeth = fit_proxy(proxy, coords)?;
+    for point in &mut teeth {
+        point[1] -= drop;
+    }
     let tt = proxy_tris(proxy)?;
     if tt.is_empty() {
         return Ok(false);
@@ -262,10 +265,20 @@ pub fn seal_lips(
     upper_up: &[[f32; 3]],
     teeth_proxy: &Pack,
 ) -> Result<f32, String> {
+    seal_fitted_lips(lib, coords, upper_up, teeth_proxy, 0.)
+}
+
+pub(crate) fn seal_fitted_lips(
+    lib: &NativeLibrary,
+    coords: &mut [[f32; 3]],
+    upper_up: &[[f32; 3]],
+    teeth_proxy: &Pack,
+    drop: f32,
+) -> Result<f32, String> {
     if upper_up.len() != coords.len() {
         return Err("upper lip offset length does not match coordinates".into());
     }
-    if !showing(lib, coords, teeth_proxy)? {
+    if !showing(lib, coords, teeth_proxy, drop)? {
         return Ok(0.);
     }
     let at = |w: f32| {
@@ -277,10 +290,10 @@ pub fn seal_lips(
     };
     let mut lo = 0.;
     let mut hi = 0.4;
-    if !showing(lib, &at(hi), teeth_proxy)? {
+    if !showing(lib, &at(hi), teeth_proxy, drop)? {
         for _ in 0..6 {
             let m = (lo + hi) * 0.5;
-            if showing(lib, &at(m), teeth_proxy)? {
+            if showing(lib, &at(m), teeth_proxy, drop)? {
                 lo = m
             } else {
                 hi = m
@@ -378,6 +391,6 @@ mod tests {
         }
         let w = seal_lips(&l, &mut c, &up, &px).unwrap();
         assert!(w > 0.);
-        assert!(!showing(&l, &c, &px).unwrap());
+        assert!(!showing(&l, &c, &px, 0.).unwrap());
     }
 }

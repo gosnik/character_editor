@@ -45,6 +45,8 @@ pub struct NativeCharacter {
     pub face_names: Vec<String>,
     /// Full MakeHuman base-vertex deltas in meters, for native animation and export.
     pub face_deltas: Vec<Vec<[f32; 3]>>,
+    /// The solid lash ribbon follows the curved lid margin, including its outer flick.
+    pub lash_blink: Vec<[f32; 3]>,
     pub recipe: AraRecipe,
     pub hair_fit: crate::native_hair::HairFitStats,
 }
@@ -209,11 +211,59 @@ fn covered_anchor_mask(
         .collect()
 }
 
+fn fastened_coat(garments: &[crate::wardrobe_assets::CustomGarment]) -> bool {
+    garments.iter().any(|g| {
+        g.slot == crate::wardrobe_assets::GarmentSlot::Jacket
+            && g.id == "engineer-female-utility-coat-canonical-v5"
+    })
+}
+
+/// Compress only the vest's ease under outerwear. Use the morphed
+/// anchors, then let normal body clearance resolve the thin inner layer.
+/// The stored garment, skinning topology and standalone fit stay intact.
+fn tuck_vest(part: &mut NativePart, coords: &[[f32; 3]]) {
+    for ((position, refs), weights) in part
+        .positions
+        .iter_mut()
+        .zip(&part.refs)
+        .zip(&part.ref_weights)
+    {
+        let anchor = refs
+            .iter()
+            .zip(weights)
+            .fold(Vec3::ZERO, |v, (&i, &weight)| {
+                v + Vec3::from(coords[i as usize]) * weight
+            });
+        *position = anchor.lerp(Vec3::from(*position), 0.18).to_array();
+    }
+    part.material["fitClearanceMm"] = json!(2.0);
+}
+
 fn wardrobe_params_for_custom_garments(
     params: &Value,
     garments: &[crate::wardrobe_assets::CustomGarment],
 ) -> Value {
     let mut wardrobe_params = params.clone();
+    // Custom hats have no stock hat ID. Hide covered extras only in the
+    // build copy so taking off the hat restores the resident's selection.
+    if garments.iter().any(|g| g.slot == crate::wardrobe_assets::GarmentSlot::Hat) {
+        if let Some(items) = wardrobe_params.get_mut("accessories").and_then(Value::as_array_mut) {
+            items.retain(|item| !item.as_str().is_some_and(crate::native_wardrobe::millinery::conflicts));
+        }
+    }
+    wardrobe_params["studioOpenCoat"] = json!(garments.iter().any(|g| {
+        g.slot == crate::wardrobe_assets::GarmentSlot::Jacket && g.id == "s012-c1-jacket-1"
+    }));
+    // The fastened workshop coat covers a waist-length top. Keep long
+    // garments intact below the coat, and never change the stored outfit.
+    if fastened_coat(garments)
+        && !matches!(
+            params["top"].as_str(),
+            Some("thobe" | "ankara_gown" | "long_tunic" | "tunic" | "lace_top" | "peplum_top")
+        )
+    {
+        wardrobe_params["top"] = json!("none");
+    }
     if garments
         .iter()
         .any(|garment| garment.slot == crate::wardrobe_assets::GarmentSlot::Beard)
@@ -435,12 +485,50 @@ fn fitted_part(
         .unwrap_or_default();
     Ok((part, delete))
 }
+
+// Filter displacement only, before UV seams split the continuous face.
+// Quad edges follow the lip rings and never bridge the closed mouth.
+fn smooth_lip_motion(delta: &mut [[f32; 3]], faces: &[u32], amount: f32) {
+    let mut links = Vec::new();
+    let mut sums = vec![Vec3::ZERO; delta.len()];
+    let mut counts = vec![0u32; delta.len()];
+    let mut active = Vec::new();
+    for face in faces.chunks_exact(4) {
+        for k in 0..4 {
+            let a = face[k] as usize;
+            let b = face[(k + 1) % 4] as usize;
+            if a == b || (delta[a] == [0.; 3] && delta[b] == [0.; 3]) {
+                continue;
+            }
+            links.push((a, b));
+            for i in [a, b] {
+                if counts[i] == 0 {
+                    active.push(i);
+                }
+                counts[i] += 1;
+            }
+        }
+    }
+    for _ in 0..8 {
+        for &(a, b) in &links {
+            sums[a] += Vec3::from(delta[b]);
+            sums[b] += Vec3::from(delta[a]);
+        }
+        for &i in &active {
+            let mean = sums[i] / counts[i] as f32;
+            delta[i] = Vec3::from(delta[i]).lerp(mean, 0.65 * amount).to_array();
+            sums[i] = Vec3::ZERO;
+        }
+    }
+}
+
 fn facial_shapes(
     lib: &NativeLibrary,
     p: &Value,
     cartoon: f32,
 ) -> Result<(Vec<String>, Vec<Vec<[f32; 3]>>), String> {
     let schema = native_catalog();
+    let expression = &schema["expression_weights"][s(p, "expression")];
     let base = array(&lib.base, "positions")?.f32()?;
     let total = ["african", "asian", "caucasian"]
         .iter()
@@ -451,6 +539,15 @@ fn facial_shapes(
     for shape in schema["face_shapes"].as_array().unwrap() {
         let name = shape["name"].as_str().unwrap();
         if name.starts_with("viseme_") && p["speechShapes"] == false {
+            continue;
+        }
+        // Baked expressions need only the active deltas and the lip seal.
+        // Full facial rigs still export every requested morph target.
+        if (p["faceShapes"] == false
+            || (p["studioFace"] == true && !crate::native_face::needed(name)))
+            && name != "mouthUpperUp"
+            && expression[name].as_f64().unwrap_or_default() == 0.
+        {
             continue;
         }
         let mut weights = BTreeMap::new();
@@ -482,6 +579,24 @@ fn facial_shapes(
             for axis in 0..3 {
                 v[axis] -= base[i * 3 + axis];
             }
+        }
+        // The enlarged lower lip can retract farther than the chin and
+        // turn inside out during a laugh. Ease excess travel into the
+        // jaw hinge and round the lower lip arc. Units are dm.
+        if name == "jawOpen" && cartoon > 0. {
+            for v in &mut moved {
+                let excess = (-v[2] - 0.14).max(0.);
+                // The rolled margin has much less downward travel than
+                // the chin. Keep it on the same arc through the open pose.
+                let roll = ((excess - 0.06) / 0.22).clamp(0., 1.);
+                let lower = (-v[1] / 0.16).clamp(0., 1.);
+                let blend = roll * roll * (3. - 2. * roll) * lower * cartoon;
+                v[1] -= (v[1] + 0.43).max(0.) * blend;
+                v[2] += cartoon * (excess - 0.16 * (excess / 0.16).tanh());
+            }
+        }
+        if cartoon > 0. && matches!(name, "jawOpen" | "mouthUpperUp" | "mouthSmile") {
+            smooth_lip_motion(&mut moved, array(&lib.base, "faceVerts")?.u32()?, cartoon);
         }
         // Typical closure calibration avoids MakeHuman's folded eyelid at full weight.
         if name.starts_with("eyeBlink") {
@@ -519,10 +634,10 @@ fn add_cartoon_offsets(
     lib: &NativeLibrary,
     recipe: &AraRecipe,
     coords: &mut [[f32; 3]],
-) -> Result<(), String> {
+) -> Result<f32, String> {
     let amount = cartoon_amount(recipe);
     if amount <= 0. {
-        return Ok(());
+        return Ok(0.);
     }
     let pack = lib.cartoon_offsets()?;
     let info = &pack.meta["cartoon"];
@@ -569,7 +684,8 @@ fn add_cartoon_offsets(
             (name("male_muscle_chest"), male * adult * muscle),
         ]);
     }
-    crate::native_morph::add_targets(pack, coords, &weights)
+    crate::native_morph::add_targets(pack, coords, &weights)?;
+    Ok(size * amount)
 }
 
 impl NativeCharacter {
@@ -584,7 +700,7 @@ impl NativeCharacter {
         } else {
             None
         };
-        add_cartoon_offsets(lib, recipe, &mut coords)?;
+        let head_scale = add_cartoon_offsets(lib, recipe, &mut coords)?;
         for target in &recipe.custom_targets {
             for &(i, d) in &target.deltas {
                 for a in 0..3 {
@@ -612,10 +728,16 @@ impl NativeCharacter {
             crate::native_anatomy::arch_feet(lib, &mut coords)?;
         }
         let (mut face_names, mut face_deltas) = facial_shapes(lib, p, cartoon_amount(recipe))?;
+        // The enlarged hm08 mouth sits lower than the fitted dental
+        // proxy. Translate both arches together in decimetres to keep
+        // their bite intact, including during the neutral lip check.
+        let dental_drop = 0.105 * head_scale;
         if let Some(teeth) = find(&lib.catalog, "teeth", s(p, "teeth")) {
             if let Some(index) = face_names.iter().position(|n| n == "mouthUpperUp") {
                 let proxy = lib.proxy(teeth["file"].as_str().ok_or("teeth has no proxy")?)?;
-                crate::native_anatomy::seal_lips(lib, &mut coords, &face_deltas[index], &proxy)?;
+                crate::native_anatomy::seal_fitted_lips(
+                    lib, &mut coords, &face_deltas[index], &proxy, dental_drop,
+                )?;
             }
         }
         // Runtime expression deltas are relative to this neutral, lip-sealed mesh.
@@ -792,6 +914,11 @@ impl NativeCharacter {
                 .parts
                 .retain(|part| !is_hair(&part.name) && part.name != "tattoo_buzz_scalp");
         }
+        let fit_goggles =
+            cartoon_amount(recipe) > 0. && wardrobe.parts.iter().any(|p| p.name == "goggles_0");
+        if fit_goggles {
+            wardrobe.parts.retain(|p| !p.name.starts_with("goggles_"));
+        }
         let mut hidden_faces = vec![false; array(&lib.base, "faceVerts")?.u32()?.len() / 4];
         for face in wardrobe.hidden_faces {
             if let Some(h) = hidden_faces.get_mut(face as usize) {
@@ -799,7 +926,15 @@ impl NativeCharacter {
             }
         }
         if !hides_hair && !has_custom_hair {
-            if let Some(item) = find(&lib.catalog, "hair", s(p, "hair")) {
+            let locks = if cartoon_amount(recipe) > 0. {
+                crate::native_locks::build(&coords, p, array(&lib.base, "faceVerts")?.u32()?, fit_goggles)
+            } else {
+                Vec::new()
+            };
+            if !locks.is_empty() {
+                wardrobe.parts.retain(|part| !is_hair(&part.name));
+                parts.extend(locks);
+            } else if let Some(item) = find(&lib.catalog, "hair", s(p, "hair")) {
                 // Cartoon mode swaps the strand cards for the solid shell built by
                 // tools/cartoon_hair (same binding, flat colour in the proxy meta).
                 let shell = format!("proxies/cartoon_hair_{}.pack", s(p, "hair"));
@@ -822,6 +957,25 @@ impl NativeCharacter {
                 parts.push(part);
             }
         }
+        let zipped = wardrobe.parts.iter().any(|p| {
+            p.name
+                .strip_suffix("_0")
+                .is_some_and(crate::native_wardrobe::outerwear::fastened)
+        });
+        let closed = zipped || fastened_coat(&recipe.custom_garments);
+        let open_front = wardrobe.parts.iter().any(|p| {
+            p.name
+                .strip_suffix("_0")
+                .is_some_and(crate::native_wardrobe::outerwear::open)
+        });
+        let cropped_front = crate::native_wardrobe::outerwear::cropped(s(&wardrobe_params, "jacket"));
+        let lapels = !open_front
+            && (wardrobe_params["studioOpenCoat"] == true
+                || wardrobe.parts.iter().any(|p| {
+                    p.name
+                        .strip_suffix("_0")
+                        .is_some_and(|id| crate::native_tailoring::JACKETS.contains(&id) && !zipped)
+                }));
         let mut hair_fit = crate::native_hair::HairFitStats::default();
         if !recipe.custom_garments.is_empty() {
             // Recompute once from the final body, including cartoon, face,
@@ -832,6 +986,12 @@ impl NativeCharacter {
                 .expect("custom garments require deformation");
             for garment in &recipe.custom_garments {
                 let mut part = garment.fit_adaptive(&coords, &deformation)?;
+                if garment.slot == crate::wardrobe_assets::GarmentSlot::Top
+                    && garment.material["fitVestUnderJacket"] == true
+                    && lapels
+                {
+                    tuck_vest(&mut part, &coords);
+                }
                 if garment.slot == crate::wardrobe_assets::GarmentSlot::Hair {
                     let fit = crate::native_hair::fit_custom_head_clearance(
                         garment,
@@ -874,6 +1034,22 @@ impl NativeCharacter {
         }
         material["roughness"] = json!(0.66);
         let face_verts = array(&lib.base, "faceVerts")?.u32()?;
+        if p["studioFace"] == true && p["faceShapes"] == true && cartoon_amount(recipe) > 0. {
+            crate::native_lips::fit(
+                &coords, face_verts, &face_names, &mut face_deltas, expression, cartoon_amount(recipe),
+            );
+        }
+        let brow_height = p["modifiers"]["eyebrows/eyebrows-trans:down|up"]
+            .as_f64().unwrap_or_default() as f32;
+        crate::native_brows::fit(
+            &mut parts, &coords, face_verts, cartoon_amount(recipe), brow_height,
+            p["studioBrowDensity"] == "plush",
+            match s(p, "studioInnerBrow") {
+                "soft" => 0.16,
+                "raised" => 0.30,
+                _ => 0.,
+            },
+        );
         let sizes = vec![4; face_verts.len() / 4];
         // The low proxy has different face indices. Use the canonical mesh when
         // occlusion is active rather than applying hm08 masks to another topology.
@@ -1291,6 +1467,60 @@ impl NativeCharacter {
                 let _ = crate::native_occlusion::cull_fully_occluded_triangles(&outer, lower)?;
             }
         }
+        // Keep only the visible V under open lapels. The workshop coat
+        // closes up to the neck. Decide before estimating skin coverage
+        // so hidden cloth cannot erase skin through an opening.
+        for garment in &recipe.custom_garments {
+            if garment.slot != crate::wardrobe_assets::GarmentSlot::Top
+                || (!open_front && !zipped && garment.material["fitVestUnderJacket"] != true)
+            {
+                continue;
+            }
+            let name = format!("custom:{}", garment.id);
+            if let Some(part) = parts.iter_mut().find(|p| p.name == name) {
+                if open_front {
+                    part.indices = part
+                        .indices
+                        .chunks_exact(3)
+                        .filter(|tri| {
+                            !tri.iter().all(|&i| {
+                                crate::native_wardrobe::outerwear::covered_by_open_front(
+                                    garment.positions_dm[i as usize], cropped_front,
+                                )
+                            })
+                        })
+                        .flatten()
+                        .copied()
+                        .collect();
+                } else if zipped && garment.material["fitVestUnderJacket"] != true {
+                    part.indices = part
+                        .indices
+                        .chunks_exact(3)
+                        .filter(|tri| {
+                            tri.iter()
+                                .any(|&i| garment.positions_dm[i as usize][1] < 0.92)
+                        })
+                        .flatten()
+                        .copied()
+                        .collect();
+                } else if closed {
+                    part.indices.clear();
+                } else if lapels {
+                    part.indices = part
+                        .indices
+                        .chunks_exact(3)
+                        .filter(|tri| {
+                            tri.iter().all(|&i| {
+                                let [x, y, z] = garment.positions_dm[i as usize];
+                                y > 2.15 && z > 0.43 && x.abs() < 0.18 + (y - 2.15) * 0.088
+                            })
+                        })
+                        .flatten()
+                        .copied()
+                        .collect();
+                }
+            }
+        }
         let mut rebuilt_adaptive_mask = false;
         // Clearance used every saved source-reviewed mask above. Preserve that
         // baseline so the final mask cannot expose a body surface that the
@@ -1328,6 +1558,31 @@ impl NativeCharacter {
                 }
             }
         }
+        if open_front
+            && !neutral.is_empty()
+            && recipe
+                .custom_garments
+                .iter()
+                .any(|g| g.slot == crate::wardrobe_assets::GarmentSlot::Top)
+        {
+            // A saved shirt mask can run to the wrist even after its sleeves
+            // were taken off. Keep the upper arm visible inside a raised cuff.
+            for (masked, quad) in final_hidden_faces
+                .iter_mut()
+                .zip(face_verts.chunks_exact(4))
+            {
+                if *masked
+                    && quad.iter().any(|&i| {
+                        let [x, y, _] = neutral[i as usize];
+                        !crate::native_wardrobe::overshirts::beneath_sleeve(x, y)
+                            && (1.65..=5.15).contains(&y)
+                    })
+                {
+                    *masked = false;
+                    rebuilt_adaptive_mask = true;
+                }
+            }
+        }
         if rebuilt_adaptive_mask {
             hidden_faces = final_hidden_faces;
             // Candidate masks use canonical native face IDs, so rebuild the
@@ -1351,10 +1606,19 @@ impl NativeCharacter {
                     && part.name == format!("custom:{}", garment.id)
             })
         };
-        if parts
-            .iter()
-            .any(|part| is_hair(&part.name) || is_custom_hair_part(part))
-        {
+        // Let the imported-hair fit see the finished collar at the nape.
+        // Hair must not itself contribute to the shirt depth projection.
+        let neckwear = crate::native_wardrobe::neckwear::build(
+            &lib.base.meta, &coords, &body,
+            parts.iter().filter(|part| !is_hair(&part.name) && !is_custom_hair_part(part)), recipe,
+        )?;
+        parts.extend(neckwear);
+        crate::native_wardrobe::pouches::attach(&mut parts, p);
+        let needs_fit = |part: &NativePart| {
+            is_custom_hair_part(part)
+                || (is_hair(&part.name) && part.material["cartoonShell"] != true)
+        };
+        if parts.iter().any(needs_fit) {
             let full_body = polygon_part(
                 "Hair collider",
                 &coords,
@@ -1367,7 +1631,12 @@ impl NativeCharacter {
                 &[],
                 &[],
             )?;
-            let clothing: Vec<NativePart> = parts
+            let braid_front = if s(p, "studioHair") == "sidebraid" {
+                crate::native_locks::drape_braid(&mut parts, &full_body)
+            } else {
+                None
+            };
+            let clothing = parts
                 .iter()
                 .filter(|part| {
                     part.name == "Outfit"
@@ -1386,18 +1655,10 @@ impl NativeCharacter {
                                     | crate::wardrobe_assets::GarmentSlot::Beard
                             ) && part.name == format!("custom:{}", garment.id)
                         })
-                })
-                .cloned()
-                .collect();
-            for part in parts
-                .iter_mut()
-                .filter(|part| is_hair(&part.name) || is_custom_hair_part(part))
-                // Built-in cartoon shells have authored clearance. Imported
-                // hair still needs bounded neck/collar fitting; this pass
-                // excludes the scalp, including a closed cap's inner surface.
-                .filter(|part| is_custom_hair_part(part) || part.material["cartoonShell"] != true)
-            {
-                let fit = crate::native_hair::fit_hair_clearance(part, &full_body, &clothing)?;
+                });
+            let collider = crate::native_hair::HairCollider::new(&full_body, clothing)?;
+            for part in parts.iter_mut().filter(|part| needs_fit(part)) {
+                let fit = collider.fit(part, braid_front)?;
                 hair_fit.corrected_vertices += fit.corrected_vertices;
                 hair_fit.max_displacement = hair_fit.max_displacement.max(fit.max_displacement);
                 hair_fit.remaining_violations += fit.remaining_violations;
@@ -1418,10 +1679,66 @@ impl NativeCharacter {
                 }
             }
         }
+        if !has_custom_beard && s(p, "facialHair") == "none" && cartoon_amount(recipe) > 0. {
+            parts.extend(crate::native_groom::build(&coords, p));
+        }
+        let fit_lids = p["studioFace"] == true && p["faceShapes"] == true && cartoon_amount(recipe) >= 0.5;
+        if !fit_lids && cartoon_amount(recipe) > 0. && (matches!(s(p, "hair"), "short03" | "braid01")
+            || s(p, "studioHair") == "bob") {
+            crate::native_hair::clear_lashes(&mut parts, &[], 1.);
+        }
+        // Angled bob shares the lower crown but its short continuous bangs
+        // already clear the brow. Sweeping those tips would split the fringe.
+        if matches!(s(p, "studioHair"), "curtains" | "scout" | "bob" | "waves" | "mane") && cartoon_amount(recipe) > 0. {
+            crate::native_hair::sweep_parted_locks(&mut parts, s(p, "studioHair"));
+        }
+        let hats = crate::native_wardrobe::millinery::build(
+            &coords, &body, p,
+            parts.iter_mut().filter(|part| is_hair(&part.name) || is_custom_hair_part(part)),
+            floor,
+        );
+        parts.extend(hats);
+        crate::native_wardrobe::hoods::drape_locks(&mut parts, floor);
+        if fit_goggles {
+            let goggles = crate::native_wardrobe::eyewear::goggles(
+                &lib.base.meta,
+                &coords,
+                parts
+                    .iter()
+                    .filter(|p| is_hair(&p.name) || is_custom_hair_part(p)),
+                &body.positions,
+                p,
+            )?;
+            parts.extend(goggles);
+        }
+        crate::native_locks::set_motion(&mut parts, p);
+        parts.extend(crate::native_wardrobe::eyewear::build(
+            &lib.base.meta,
+            &coords,
+            &body.positions,
+            p,
+        )?);
         remove_fully_culled_custom_parts(&mut parts);
         parts.insert(0, body);
         if recipe.cartoon.enabled && recipe.cartoon.strength > 0. {
             for part in &mut parts {
+                if matches!(part.name.as_str(), "Teeth" | "Tongue") {
+                    if p["studioFace"] == true {
+                        part.material["studioCavity"] = json!(cartoon_amount(recipe));
+                    }
+                    for point in &mut part.positions {
+                        point[1] -= dental_drop;
+                    }
+                    if part.name == "Teeth" && part.material["color"] == "#a3a3a3" {
+                        // Warm enamel retains its original texture. Ease in the
+                        // tint with the same slider as the rest of the face.
+                        let tint = |v: f32| (163. + (v - 163.) * recipe.cartoon.strength).round() as u8;
+                        part.material["color"] = json!(format!(
+                            "#{:02x}{:02x}{:02x}", tint(255.), tint(243.), tint(223.)
+                        ));
+                    }
+                }
+                crate::native_cartoon::portrait_material(&part.name, &mut part.material, p);
                 crate::native_cartoon::stylise_part(
                     &part.name,
                     &mut part.material,
@@ -1429,6 +1746,9 @@ impl NativeCharacter {
                 );
             }
         }
+        let top = crate::native_growth::apply(
+            recipe, &lib.base.meta, &mut coords, &mut parts, &mut face_deltas, floor, top,
+        )?;
         for part in &mut parts {
             for v in &mut part.positions {
                 v[0] *= 0.1;
@@ -1443,17 +1763,155 @@ impl NativeCharacter {
                 }
             }
         }
-        let rig = if s(p, "rig") != "none" {
-            let mut rig = NativeRig::build(lib, &coords, floor, p)?;
+        let mut rig = if s(p, "rig") != "none" {
+            let mut rig = NativeRig::build_with_toe_pivot_fit(
+                lib,
+                &coords,
+                floor,
+                p,
+                cartoon_amount(recipe),
+            )?;
             if let Some(realistic) = realistic_clearance {
                 let cartoon = crate::native_rig::arm_clearance(lib, &coords)?;
                 rig.set_arm_spread((cartoon - realistic) * ARM_SPREAD_GAIN);
+            }
+            // Let the hands swing clear of the jacket. A skirt and a
+            // coat share this allowance so their offsets do not stack.
+            let mut coat_clearance = if zipped {
+                // The gathered half-zip sleeve passes the hip during a wave.
+                if parts.iter().any(|p| p.name == "arcade_anorak_0") { 0.18_f32 } else { 0.055 }
+            } else if let Some(id) = parts.iter().find_map(|p| {
+                p.name
+                    .strip_suffix("_0")
+                    .filter(|id| *id == "suit_jacket" || crate::native_wardrobe::outerwear::trim(id).is_some())
+            }) {
+                // A deep elbow bend brings exposed forearms into the raised
+                // sleeve edge. Use the same swing clearance as rolled cuffs.
+                let tails = crate::native_wardrobe::outerwear::has_tails(id);
+                let exposed_forearm = tails || matches!(id, "cropped_denim" | "safari_jacket");
+                rig.fit_sleeves(tails, open_front || exposed_forearm);
+                if crate::native_wardrobe::outerwear::long_sleeves(id) {
+                    if crate::native_wardrobe::pushed_sleeves(p, id) {
+                        rig.fit_pushed_cuffs(p["weight"].as_f64().unwrap_or(0.5) as f32);
+                    }
+                    0.19
+                } else if open_front { 0.225 } else { 0.135 }
+            } else {
+                // Short cuffs need clearance during a stride. A full puff
+                // sleeve only needs to ease the deepest bend of a wave.
+                let mut shirt_clearance = 0.;
+                if let Some(short) = parts.iter().find_map(|part| match part.name.as_str() {
+                    "jive_blouse_1" | "promenade_blouse_1" | "orchard_blouse_0" => Some(true),
+                    "cameo_blouse_0" | "regent_blouse_0" => Some(false),
+                    "matinee_blouse_0" | "sundial_blouse_1" => Some(true),
+                    name if name.strip_suffix("_0").is_some_and(crate::native_wardrobe::is_shirt) => {
+                        let short = crate::native_wardrobe::short_shirt(name.trim_end_matches("_0"));
+                        // The exposed inner arm brushes the side seam. Share the
+                        // stance allowance with any wide skirt or trouser below.
+                        if short {
+                            shirt_clearance = 0.225;
+                        } else if name == "ledger_shirt_0" && parts.iter().any(|p| p.name == "belt_0") {
+                            // The long cuffs sweep across the exposed belt when waving.
+                            shirt_clearance = 0.155;
+                        }
+                        Some(short)
+                    }
+                    name if name.ends_with("_0") => crate::native_wardrobe::trades::design(name.trim_end_matches("_0"))
+                        .map(|cut| {
+                            // A rolled cuff needs room beside the ribcage
+                            // even over narrow-waisted trousers or no bottom.
+                            let block = cut.shirt_block(&p["garmentStyles"][cut.id]);
+                            // Short sleeves expose the upper arm and the quilted
+                            // yoke needs space even with a long shirt underneath.
+                            if block == "prison_top" || cut.id.ends_with("_puffer_vest") {
+                                shirt_clearance = 0.155;
+                            }
+                            if (block == "uniform_shirt" && cut.interchangeable())
+                                || (block == "uniform_shirt_long" && cut.id == "orchard_puffer_vest")
+                            {
+                                shirt_clearance = 0.225;
+                            }
+                            // The relaxed upper arm can press into the patrol shirt
+                            // while the opposite arm waves. Blend up to the short
+                            // shirt stance as the cartoon biceps fill out.
+                            if cut.id == "patrol_shirt" {
+                                let muscle = p["muscle"].as_f64().unwrap_or(0.5) as f32;
+                                shirt_clearance = 0.155 + 0.07 * ((muscle - 0.60) / 0.20).clamp(0., 1.);
+                            }
+                            // Give the long golf sleeves room to swing past
+                            // the strap when a belt is added to the outfit.
+                            if cut.id == "golf_vest" && parts.iter().any(|p| p.name == "belt_0") {
+                                shirt_clearance = 0.155;
+                            }
+                            block != "uniform_shirt_long"
+                        }),
+                    _ => None,
+                }) {
+                    rig.fit_sleeves(false, short);
+                }
+                shirt_clearance
+            };
+            let workcoat = parts.iter().any(|p| p.name.strip_suffix("_0")
+                .is_some_and(crate::native_wardrobe::outerwear::workcoat));
+            if workcoat && parts.iter().any(|part| part.material["fitHeadOuterCapGridDM"].is_number()) {
+                rig.fit_high_collar();
+            }
+            // Leave space for the hand swing alongside a flared skirt.
+            // Use only the upper folds, below the sleeve but within reach.
+            if let Some(skirt) = parts.iter().find(|p| p.name.ends_with("_skirt_0")) {
+                let ring = crate::native_tailoring::SKIRT_RING;
+                let width = |rows: &[[f32; 3]]| rows.iter().map(|p| p[0].abs()).fold(0., f32::max);
+                if skirt.positions.len() >= 15 * ring {
+                    let waist = width(&skirt.positions[..ring]);
+                    let reach = width(&skirt.positions[8 * ring..15 * ring]);
+                    // A raised waistband is wider than the natural waist.
+                    // Allow for the exposed forearm beside a short sleeve
+                    // even when the measured skirt flare is small.
+                    let min_angle = if parts.iter().any(|p| matches!(p.name.as_str(),
+                        "matinee_blouse_0" | "sundial_blouse_0" | "promenade_blouse_0" | "mod_blouse_0")) { 0.147 } else { 0.075 };
+                    let extra = ((reach - waist) / waist.max(0.01) * 0.145).clamp(min_angle, 0.24);
+                    rig.set_stride_clearance(extra, true);
+                    coat_clearance = (coat_clearance - extra).max(0.);
+                }
+            } else if parts.iter().any(|p| p.name.strip_suffix("_0")
+                .is_some_and(|id| id == "cargo_shorts" || crate::native_wardrobe::trades::is_bottom(id)
+                    || crate::native_wardrobe::separates::fitted_leg(id)
+                    || crate::native_wardrobe::separates::trouser(id))) {
+                // Shorts and cropped legs expose the calf to the folded
+                // thigh at the peak of a run.
+                let shorts = parts.iter().any(|p| matches!(p.name.as_str(), "news_pants_0" | "deck_shorts_0" | "cargo_shorts_0")
+                    || p.name.strip_suffix("_0").and_then(crate::native_wardrobe::separates::crop_length).is_some());
+                // The tapered waist of the turned-cuff trousers needs less
+                // room at rest than the bibs. Keep the natural hand position.
+                let extra = if parts.iter().any(|p| p.name.strip_suffix("_0")
+                    .is_some_and(crate::native_wardrobe::separates::trouser)) { 0.045 } else { 0.155 };
+                let wears = |name: &str| parts.iter().any(|p| p.name == name);
+                let rolled = (wears("ranch_jeans_0") && wears("combat_boots_0"))
+                    || (wears("stove_jeans_0") && wears("sneakers_0"));
+                if rolled || wears("track_pants_0") || wears("palazzo_pants_0") || wears("dance_slacks_0") || wears("country_slacks_0") || wears("pleat_pants_0") {
+                    rig.fit_wide_legs(rolled);
+                }
+                // Turned-up cuffs expose the calf on the upswing.
+                let ankle_cuffs = wears("sneakers_0")
+                    && (wears("barrel_jeans_0") || wears("utility_cargos_0") || wears("track_pants_0") || wears("country_slacks_0"))
+                    || (wears("utility_cargos_0") && wears("combat_boots_0"));
+                rig.set_stride_clearance(extra, shorts || rolled || ankle_cuffs || workcoat);
+                coat_clearance = (coat_clearance - extra).max(0.);
+            } else if workcoat {
+                // The lower leg folds back into the coat hem on a run.
+                // Share the existing airborne kick correction with shorts.
+                rig.set_stride_clearance(0.045, true);
+                coat_clearance = (coat_clearance - 0.045).max(0.);
+            }
+            rig.set_arm_spread(rig.arm_spread() + coat_clearance);
+            if crate::native_wardrobe::gloves::selected(p).is_some() {
+                rig.fit_gloved_stride();
             }
             Some(rig)
         } else {
             None
         };
-        if let Some(rig) = &rig {
+        if let Some(rig) = &mut rig {
             // Imported animation ids use a library prefix. Recipe validation
             // permits those ids before the corresponding library has loaded,
             // so verify the completed rig where its skeleton is known.
@@ -1465,6 +1923,13 @@ impl NativeCharacter {
                     ));
                 }
             }
+            if let Some(top) = parts.iter().find(|part| part.name.strip_suffix("_0")
+                .and_then(crate::native_wardrobe::pullover_trim).is_some()) {
+                let jacket = parts.iter().find(|part| part.name.strip_suffix("_0")
+                    .is_some_and(|id| crate::native_tailoring::JACKETS.contains(&id)));
+                rig.fit_pullover(top, jacket);
+            }
+            rig.bind_suit_panels(&parts);
             parts = parts
                 .iter()
                 .map(|part| {
@@ -1475,6 +1940,26 @@ impl NativeCharacter {
                     }
                 })
                 .collect();
+            for part in &parts {
+                if matches!(part.name.as_str(), "palazzo_pants_0" | "dance_slacks_0" | "country_slacks_0" | "pleat_pants_0") {
+                    rig.add_supports(part, true);
+                } else if is_grounding_footwear(&part.name, &recipe.custom_garments) {
+                    rig.add_supports(part, false);
+                }
+            }
+            if rig.needs_bare_feet()
+                && let Some(body) = parts.iter().find(|part| part.name == "Body")
+            {
+                rig.add_supports(body, false);
+            }
+        }
+        // Capture floor and joint supports from the complete fitted mesh.
+        // The compact render streams keep the same rest pose and foot motion.
+        if s(p, "detail") == "low" || cfg!(any(target_os = "android", target_os = "ios")) {
+            for part in &mut parts {
+                crate::native_wardrobe::footwear::reduced::reduce(part, rig.as_ref());
+                crate::native_wardrobe::outerwear::reduced::reduce(part, rig.as_ref());
+            }
         }
         let mut result = Self {
             parts,
@@ -1482,6 +1967,7 @@ impl NativeCharacter {
             rig,
             face_names,
             face_deltas,
+            lash_blink: Vec::new(),
             recipe: recipe.clone(),
             hair_fit,
         };
@@ -1490,6 +1976,13 @@ impl NativeCharacter {
                 if part.name == "Body" || part.name == "Outfit" {
                     subdivide(part);
                 }
+            }
+        }
+        if fit_lids {
+            crate::native_lids::fit(&mut result, &coords, floor);
+            crate::native_hair::clear_sockets(&mut result.parts);
+            if matches!(s(p, "hair"), "short03" | "braid01") || s(p, "studioHair") == "bob" {
+                crate::native_hair::clear_lashes(&mut result.parts, &result.lash_blink, 0.1);
             }
         }
         Ok(result)
@@ -1521,7 +2014,7 @@ impl NativeCharacter {
         output
     }
 }
-fn subdivide(part: &mut NativePart) {
+pub(super) fn subdivide(part: &mut NativePart) {
     // Native midpoint refinement retains all material/UV/reference boundaries.
     let mut edges = BTreeMap::new();
     let mut indices = vec![];
@@ -1606,6 +2099,15 @@ mod custom_underwear_tests {
             skin_weight_source_topology: None,
             material: json!({}),
         }
+    }
+
+    #[test]
+    fn custom_hat_covers_forehead_extras_but_keeps_optical_frames() {
+        let params = json!({"accessories": ["watch", "goggles", "glasses_round"]});
+        let fitted = wardrobe_params_for_custom_garments(&params, &[garment(GarmentSlot::Hat, json!({}))]);
+        assert_eq!(fitted["accessories"], json!(["watch", "glasses_round"]));
+        let uncovered = wardrobe_params_for_custom_garments(&params, &[]);
+        assert_eq!(uncovered["accessories"], json!(["watch", "goggles", "glasses_round"]));
     }
 
     #[test]
@@ -1892,6 +2394,7 @@ mod custom_underwear_tests {
             rig: None,
             face_names: vec![],
             face_deltas: vec![],
+            lash_blink: vec![],
             recipe: AraRecipe::default(),
             hair_fit: Default::default(),
         };

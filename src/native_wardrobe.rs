@@ -3,6 +3,104 @@
 //! The baker records each procedural mesh in its neutral body pose plus three
 //! body references per vertex.  Reconstructing from those references keeps
 //! garments attached to every MakeHuman morph without invoking Node or Ara.
+mod earrings;
+pub mod eyewear;
+pub mod millinery;
+pub mod neckwear;
+pub mod pouches;
+pub mod gloves;
+pub mod footwear;
+mod knits;
+mod bodices;
+pub(crate) mod trades;
+pub(crate) mod outerwear;
+pub(crate) mod hoods;
+pub(crate) mod overshirts;
+pub(crate) mod separates;
+
+// All fitted parts share the same built-in defaults. Library-dependent
+// animation and garment imports are resolved separately by the host.
+static SCHEMA: std::sync::LazyLock<Value> = std::sync::LazyLock::new(crate::ara::native_catalog);
+
+/// Coats whose lower sleeves have a separate, fitted wrist opening.
+pub fn adjustable_sleeves(id: &str) -> bool {
+    outerwear::long_sleeves(id)
+}
+
+pub(crate) fn pushed_sleeves(params: &Value, id: &str) -> bool {
+    adjustable_sleeves(id) && params["garmentStyles"][id]["sleeves"] == "pushed"
+}
+
+pub(crate) fn uses_knitwear_panel(id: &str) -> bool {
+    knits::block(id) != id
+}
+
+// Set ID, display name, independent top and bottom IDs.
+const DRESSES: &[(&str, &str, &str, &str)] = &[
+    ("regent_dress", "Regent walk", "regent_blouse", "regent_skirt"),
+    ("matinee_dress", "Matinee", "matinee_blouse", "matinee_skirt"),
+    ("sundial_dress", "Sundial", "sundial_blouse", "sundial_skirt"),
+    ("lilac_dress", "Lilac garden", "lilac_blouse", "lilac_skirt"),
+    ("cameo_dress", "Cameo evening", "cameo_blouse", "cameo_skirt"),
+    ("deco_dress", "Jazz club", "deco_blouse", "deco_skirt"),
+    ("orchard_dress", "Orchard tea", "orchard_blouse", "orchard_skirt"),
+    ("promenade_dress", "Promenade", "promenade_blouse", "promenade_skirt"),
+    ("jive_dress", "Lemon swing", "jive_blouse", "jive_skirt"),
+    ("mod_dress", "Mod club", "mod_blouse", "mod_skirt"),
+];
+
+pub(crate) fn pullover_trim(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "sunset_knit" => "#a33e1d",
+        "scholar_knit" | "porch_knit" => "#f4ebd9",
+        "links_knit" => "#fff4d9",
+        "cricket_knit" => "#243853",
+        "fjord_knit" => "#f6f1dc",
+        "harbour_knit" => "#cf944e",
+        "campus_crew" => "#fff5e5",
+        "maple_knit" => "#ffc073",
+        _ => return None,
+    })
+}
+
+pub(crate) fn is_shirt(id: &str) -> bool {
+    pullover_trim(id).is_some() || crate::native_tailoring::shirting::trim(id).is_some()
+}
+
+pub(crate) fn short_shirt(id: &str) -> bool {
+    knits::block(id) != "uniform_shirt_long"
+}
+
+pub(crate) fn is_bodice(id: &str) -> bool {
+    is_shirt(id)
+        || trades::design(id).is_some() || DRESSES.iter().any(|&(_, _, top, _)| top == id)
+}
+
+pub(crate) fn register_cuts(schema: &mut Value) {
+    knits::register(schema);
+    separates::register(schema);
+    trades::register(schema);
+    outerwear::register(schema);
+    earrings::register(schema);
+    eyewear::register(schema);
+    neckwear::register(schema);
+    pouches::register(schema);
+    gloves::register(schema);
+    millinery::register(schema);
+    footwear::period::register(schema);
+    for &(id, label, top, bottom) in DRESSES {
+        let choices = schema["fields"].as_array_mut().unwrap().iter_mut()
+            .find(|f| f["id"] == "outfit").unwrap()["choices"].as_array_mut().unwrap();
+        choices.push(json!({"id":id,"name":format!("{label} dress")}));
+        schema["outfit_sets"].as_array_mut().unwrap().push(json!({
+            "id":id,"label":label,"top":top,"bottom":bottom,"paired":true
+        }));
+    }
+    schema["garments"].as_array_mut().unwrap().push(json!({
+        "id":"combat_boots", "slot":"feet", "label":"Combat boots",
+        "color":"#44342b", "color2":"#75563a", "patterns":["nappa","leather","workwear","solid"]
+    }));
+}
 use crate::{
     native_assets::NativeLibrary,
     native_character::{NativePart, SkinWeightSourceTopology},
@@ -89,6 +187,14 @@ fn is_adaptive_stock_clothing(id: &str, slot: Option<&str>) -> bool {
 
 #[derive(Deserialize)]
 struct Bake {
+    #[serde(skip)]
+    sleeveless: OnceLock<Result<bodices::Pattern, String>>,
+    #[serde(skip)]
+    high_neck: OnceLock<Result<bodices::Pattern, String>>,
+    #[serde(skip)]
+    promenade: OnceLock<Result<bodices::Pattern, String>>,
+    #[serde(skip)]
+    buttoned: OnceLock<Result<Vec<u32>, String>>,
     parts: std::collections::BTreeMap<String, Vec<Template>>,
     #[serde(default)]
     #[serde(rename = "sets")]
@@ -128,7 +234,7 @@ impl RigidTransform {
             .to_array()
     }
 }
-fn joint(meta: &Value, coords: &[[f32; 3]], name: &str) -> Option<Vec3> {
+pub(crate) fn joint(meta: &Value, coords: &[[f32; 3]], name: &str) -> Option<Vec3> {
     let indices = meta.get("joints")?.get(name)?.as_array()?;
     if indices.is_empty() {
         return None;
@@ -188,6 +294,40 @@ fn rigid_transform(
     })
 }
 
+// Validate once, before publishing a shared bake. Both the inner-shirt
+// mask and the layer separator index into these triangles during fitting.
+fn decode_bake(bytes: &[u8], body_vertices: usize) -> Result<Bake, String> {
+    let bake: Bake = serde_json::from_slice(bytes).map_err(|e| format!("wardrobe JSON: {e}"))?;
+    for part in bake.parts.values().flatten() {
+        if part.refs.iter().flatten().any(|&r| r as usize >= body_vertices) {
+            return Err(format!("Out-of-range wardrobe binding for {}", part.name));
+        }
+        if part.indices.len() % 3 != 0
+            || part
+                .indices
+                .iter()
+                .any(|&i| i as usize >= part.positions.len())
+        {
+            return Err(format!(
+                "Invalid wardrobe triangle indices for {}",
+                part.name
+            ));
+        }
+    }
+    // Projected panels need one binding per vertex. Other stock parts
+    // (for example rigid props) can legitimately have no skin bindings.
+    for (id, parts) in &bake.parts {
+        if trades::uses_block(id) || id == "trousers" {
+            for part in parts {
+                if part.refs.len() != part.positions.len() || part.weights.len() != part.positions.len() {
+                    return Err(format!("Missing wardrobe bindings for {}", part.name));
+                }
+            }
+        }
+    }
+    Ok(bake)
+}
+
 fn baked(lib: &NativeLibrary) -> Result<Arc<Bake>, String> {
     static CACHE: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Bake>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
@@ -210,8 +350,9 @@ fn baked(lib: &NativeLibrary) -> Result<Arc<Bake>, String> {
     if text.len() > 128 * 1024 * 1024 {
         return Err("wardrobe exceeds decompression limit".into());
     }
-    let parsed: Arc<Bake> =
-        Arc::new(serde_json::from_slice(&text).map_err(|e| format!("wardrobe JSON: {e}"))?);
+    let body_vertices = lib.base.arrays.get("positions")
+        .ok_or("base positions missing")?.f32()?.len() / 3;
+    let parsed = Arc::new(decode_bake(&text, body_vertices)?);
     let mut cache = cache.lock().map_err(|_| "wardrobe cache poisoned")?;
     // Bound retained template libraries when a host swaps asset roots.
     if cache.len() >= 2 && !cache.contains_key(&lib.root) {
@@ -236,7 +377,7 @@ fn strings<'a>(p: &'a Value, key: &str) -> impl Iterator<Item = &'a str> {
         .filter(|x| !x.is_empty() && *x != "none")
 }
 fn style(p: &Value, id: &str, mut material: Value) -> Value {
-    let schema = crate::ara::native_catalog();
+    let schema = &*SCHEMA;
     let defaults = schema["garments"]
         .as_array()
         .and_then(|a| a.iter().find(|g| g["id"] == id));
@@ -258,6 +399,13 @@ fn style(p: &Value, id: &str, mut material: Value) -> Value {
     }
     let owned = Value::Object(overrides);
     let o = &owned;
+    // The varsity neck rib matches the jersey until a trim dye is chosen.
+    if id == "varsity_top" && material["name"] == "Varsity rib" && o["trimColor"].is_string() {
+        material["name"] = json!("Contrast rib");
+    }
+    if crate::native_tailoring::accent(id, &mut material, o) {
+        return material;
+    }
     let Some(m) = material.as_object_mut() else {
         return material;
     };
@@ -271,6 +419,11 @@ fn style(p: &Value, id: &str, mut material: Value) -> Value {
     // fabric mask; it is never merely a saved UI value.
     if let Some(pattern) = o.get("pattern").and_then(Value::as_str) {
         m.insert("pattern".into(), json!(pattern));
+        if matches!(pattern, "knit" | "rib" | "bands" | "breton") || crate::native_texture::print_pitch(pattern).is_some() {
+            m.remove("map");
+            m.remove("normalMap");
+            return material;
+        }
         m.insert(
             "map".into(),
             json!(format!("textures/wardrobe_pattern_{pattern}.png")),
@@ -414,11 +567,11 @@ fn instantiate(
         material["cartoonBeard"] = json!(true);
     }
     if id.starts_with("earrings:") {
-        material["color"] = json!(if params["earringMetal"] == "silver" {
-            "#d9dbe0"
-        } else {
-            "#e0b45a"
-        });
+        material["color"] = json!(earrings::alloy(params));
+    }
+    let mut material = style(params, id, material);
+    if let Some(cut) = trades::design(id) {
+        trades::shirt(cut, &mut material, &params["garmentStyles"][id]);
     }
     NativePart {
         name: t.name,
@@ -429,7 +582,7 @@ fn instantiate(
         ref_weights: t.weights,
         rigid_joint: t.rigid_joint,
         skin_weight_source_topology: None,
-        material: style(params, id, material),
+        material,
     }
 }
 
@@ -472,6 +625,10 @@ fn separate_layers(
             (Vec3::from(part.positions[i]) - base).dot(normal),
         ))
     };
+    let tucked_shirt = parts.iter().any(|p| p.material["studioTucked"] == true
+        && p.name.strip_suffix("_0").is_some_and(|id| !short_shirt(id)));
+    let long_open = parts.iter().any(|p| p.name.strip_suffix("_0")
+        .is_some_and(|id| outerwear::open(id) && !outerwear::cropped(id)));
     for outer in 2..=3u8 {
         let mut inner = vec![f32::NEG_INFINITY; coords.len()];
         for (part, _) in parts
@@ -479,9 +636,35 @@ fn separate_layers(
             .zip(layers)
             .filter(|(_, l)| (1..outer).contains(*l))
         {
+            // Below the yoke a full skirt blends both legs, with the same
+            // first reference around an entire ring. Its radius is not
+            // clearance at that one hip. Fit the jacket over the actual
+            // skirt surface in overshirts::fit instead.
+            if outer == 3 && long_open && part.name.ends_with("_skirt_0") {
+                continue;
+            }
+            // The fitted shirt carries the outer cloth after projection.
+            // Reserve its maximum lift before settling a jacket over it.
+            let thickness = part.name.strip_suffix("_0").map_or(0., |id| {
+                if is_shirt(id) { 0.046 }
+                else { trades::design(id).map_or(0., trades::Design::thickness) }
+            });
+            // Hidden sleeve vertices must not inflate the jacket.
+            let visible = (outer == 3
+                && (part.material["studioTucked"] == true || knits::cut_part(part)))
+            .then(|| {
+                let mut mask = vec![false; part.positions.len()];
+                for &i in &part.indices {
+                    mask[i as usize] = true;
+                }
+                mask
+            });
             for i in 0..part.positions.len() {
+                if visible.as_ref().is_some_and(|mask| !mask[i]) {
+                    continue;
+                }
                 if let Some((v, _, h)) = height(part, i) {
-                    inner[v] = inner[v].max(h);
+                    inner[v] = inner[v].max(h + thickness);
                 }
             }
         }
@@ -492,9 +675,28 @@ fn separate_layers(
             inner = grown;
         }
         for (part, _) in parts.iter_mut().zip(layers).filter(|(_, l)| **l == outer) {
+            let high = part
+                .name
+                .strip_suffix("_0")
+                .is_some_and(|id| outerwear::fastened(id) || outerwear::open(id));
+            let inset = part.name.strip_suffix("_1").is_some_and(outerwear::long_sleeves);
+            // The long coat spans the shirt placket and its raised trim.
+            // Leave another 5 mm over the fitted insert during arm swings.
+            let gap = if tucked_shirt && part.name.strip_suffix("_0").is_some_and(outerwear::has_tails) {
+                LAYER_GAP + 0.05
+            } else {
+                LAYER_GAP
+            };
             for i in 0..part.positions.len() {
                 if let Some((v, n, h)) = height(part, i) {
-                    let need = inner[v] + LAYER_GAP;
+                    let mut need = inner[v] + gap;
+                    // Keep the turned-in wrist and neck edges outside the
+                    // skin using the fitted reference, even on a broad neck.
+                    if inset {
+                        need = need.max(0.14);
+                    } else if high {
+                        need = need.max(0.105);
+                    }
                     if need.is_finite() && h < need {
                         part.positions[i] =
                             (Vec3::from(part.positions[i]) + n * (need - h)).to_array();
@@ -722,7 +924,7 @@ pub fn build_wardrobe_with_deformation(
         .ok_or("base faces missing")?
         .u32()?;
     let current_normals = body_normals(coords, faces);
-    let schema = crate::ara::native_catalog();
+    let schema = &*SCHEMA;
     let mut effective = params.clone();
     let set = schema["outfit_sets"]
         .as_array()
@@ -754,6 +956,14 @@ pub fn build_wardrobe_with_deformation(
                 }
             }
         }
+        if set["paired"] == true {
+            for key in ["top", "bottom"] {
+                let id = set[key].as_str().unwrap();
+                if effective["garmentStyles"][id]["finish"].is_null() {
+                    effective["garmentStyles"][id]["finish"] = json!("tailored");
+                }
+            }
+        }
     } else if s(params, "outfit").is_none() {
         for key in ["top", "bottom", "jacket"] {
             if let Some(x) = s(params, key) {
@@ -763,14 +973,20 @@ pub fn build_wardrobe_with_deformation(
     }
     for key in ["shoes", "hat"] {
         if let Some(x) = s(params, key) {
-            chosen.insert(if x == "combat_boots" {
-                "boots".into()
-            } else {
-                x.into()
-            });
+            chosen.insert(x.into());
         }
     }
-    chosen.extend(strings(params, "accessories").map(str::to_owned));
+    let fitted_hat = params["hat"].as_str().is_some_and(millinery::supported);
+    let frame = eyewear::selected(params);
+    let has_neckwear = neckwear::selected(params).is_some();
+    chosen.extend(
+        strings(params, "accessories")
+            .filter(|id| !fitted_hat || !millinery::conflicts(id))
+            .filter(|id| !eyewear::on_eyes(id) || Some(*id) == frame)
+            .filter(|id| *id != neckwear::trail::ID && !neckwear::supported(id) && !gloves::supported(id))
+            .map(|id| if pouches::supported(id) { "belt" } else { id })
+            .map(str::to_owned),
+    );
     let years = if params["age"].as_f64().unwrap_or(0.5) < 0.5 {
         11. + (params["age"].as_f64().unwrap_or(0.5) - 0.1875) / 0.3125 * 14.
     } else {
@@ -793,7 +1009,8 @@ pub fn build_wardrobe_with_deformation(
         chosen.insert(format!("facialHair:{x}"));
     }
     if let Some(x) = s(params, "earrings") {
-        chosen.insert(format!("earrings:{x}"));
+        let block = if earrings::supported(x) { "studs" } else { x };
+        chosen.insert(format!("earrings:{block}"));
     }
     if let Some(x) = s(params, "weapon") {
         chosen.insert(format!("weapon:{x}"));
@@ -818,8 +1035,216 @@ pub fn build_wardrobe_with_deformation(
     // Clothing layer of each part, for `separate_layers`.
     let mut layers = vec![];
     let mut adaptive_clothing = vec![];
+    let mut shoes = None;
+    let shell = chosen
+        .iter()
+        .find(|id| outerwear::trim(id).is_some())
+        .map(|id| outerwear::fastened(id));
+    let open = chosen.iter().any(|id| outerwear::open(id));
+    let turned_collar = chosen.contains("open_cardigan") || chosen.contains("engineer_coat");
+    let linen = chosen.contains("linen_overshirt");
+    let festival = chosen.contains("festival_denim");
+    let pushed = chosen.iter().any(|id| pushed_sleeves(params, id));
+    let workcoat = chosen.iter().any(|id| outerwear::workcoat(id));
+    let long_coat = chosen.iter().any(|id| outerwear::has_tails(id));
+    let short = chosen.iter().any(|id| outerwear::cropped(id));
+    let layered_knit = chosen.iter().any(|id| pullover_trim(id).is_some())
+        && chosen.iter().any(|id| outerwear::block(id) == "suit_jacket");
+    let stock_suit = chosen.contains("suit_jacket");
+    let covered = stock_suit || chosen.contains("overcoat");
+    // A matched dress uses the raised skirt yoke instead of the
+    // pencil skirt's separate strap. Keep that strap on loose separates.
+    let dress_yoke = [
+        ("heirloom_blouse", "walking_skirt"),
+        ("orchard_blouse", "orchard_skirt"),
+        ("jive_blouse", "jive_skirt"),
+        ("mod_blouse", "mod_skirt"),
+        ("promenade_blouse", "promenade_skirt"),
+    ].into_iter().find_map(|(top, skirt)| {
+        (chosen.contains(top) && chosen.contains(skirt)).then_some(skirt)
+    });
+    // Turn up trousers over high shoes. Use the same hem for the skin
+    // mask, leg silhouette and folded edge, including in town exports.
+    let shoe_hem = if chosen.contains("sneakers") {
+        ["stove_jeans", "barrel_jeans", "track_pants", "utility_cargos", "country_slacks"]
+            .into_iter()
+            .find(|id| chosen.contains(*id))
+            .map(|id| (id, 6.45))
+    } else if chosen.contains("combat_boots") {
+        ["ranch_jeans", "ledger_pants", "mill_pants", "utility_cargos"]
+            .into_iter()
+            .find(|id| chosen.contains(*id))
+            .map(|id| (id, if matches!(id, "ranch_jeans" | "utility_cargos") { 5.65 } else { 6.25 }))
+    } else {
+        None
+    };
+    let ankle = |id: &str| shoe_hem.filter(|(name, _)| *name == id).map(|(_, h)| h);
+    let mut fitted_pattern = None;
+    let exposed = shell.is_none() && !covered && params["studioOpenCoat"] != true;
+    // Use the same block for the mesh, body mask, collar and projected outer
+    // panel. A mask from the original shirt can hide an exposed forearm.
+    let block_for = |id: &str| trades::design(id)
+        .map(|c| c.shirt_block(&effective["garmentStyles"][id]));
     for id in chosen {
-        if let Some(parts) = bake.parts.get(&id) {
+        let block = block_for(&id).unwrap_or_else(|| outerwear::block(&id));
+        let camp = trades::design(&id).is_some_and(|c| c.camp_collar(&effective["garmentStyles"][&id]));
+        let templates = if let Some(cut) = trades::design(&id) {
+            trades::cut(&bake, cut, block, camp)
+        } else if footwear::period::supported(&id) {
+            footwear::period::cut(&bake, &id)
+        } else if id == "combat_boots" {
+            // The baked boot asset supplies shafts only. Match their lower
+            // edge to a complete laced upper, sole and instep on the same rig.
+            let mut boots = bake
+                .parts
+                .get("sneakers")
+                .ok_or("missing shoe block")?
+                .clone();
+            let shafts = bake.parts.get("boots").ok_or("missing boot shafts")?;
+            boots.extend(shafts.iter().cloned());
+            for (i, p) in boots.iter_mut().enumerate() {
+                p.name = format!("combat_boots_{i}");
+                if p.material["name"] == "Boot shafts" {
+                    // Flare the cuff around the tapering shin. The original
+                    // block turns inward at its upper edge, under the calf.
+                    for [x, y, z] in &mut p.positions {
+                        let t = ((*y + 6.8) / 0.96).clamp(0., 1.);
+                        let axis = x.signum() * (2.16 - 0.21 * t);
+                        *x += (*x - axis) * (0.08 + 0.52 * t * t);
+                        *z += (*z + 0.03) * (0.08 + 0.61 * t * t);
+                        let ankle = ((-6.66 - *y) / 0.44).clamp(0., 1.);
+                        *x += (*x - axis) * 0.27 * ankle;
+                        *z += (*z + 0.03) * 0.28 * ankle;
+                        *y -= 0.34 * ankle;
+                    }
+                }
+                let accent = match p.material["name"].as_str() {
+                    Some("Sneaker midsole") => Some("#362e29"),
+                    Some("Sneaker outsole") => Some("#201e1e"),
+                    Some("Sneaker laces") => Some("#bf9052"),
+                    _ => None,
+                };
+                if let Some(dye) = accent {
+                    p.material["color"] = json!(dye);
+                }
+            }
+            for block in ["sneakers", "boots"] {
+                if let Some(mask) = bake.hidden_faces.get(block) {
+                    hidden.extend(mask.iter().copied());
+                }
+            }
+            Some(boots)
+        } else if long_coat && !short_shirt(&id) {
+            knits::cut(&bake, &id, true)
+        } else {
+            outerwear::cut(&bake, &id)
+        };
+        let lapels = exposed && !has_neckwear && id == "promenade_blouse";
+        let recut = lapels || (exposed && is_bodice(&id) && knits::block(&id) == "tank_top");
+        if let Some(mut parts) = templates {
+            if dress_yoke == Some(id.as_str()) {
+                parts.truncate(1);
+            }
+            // The rolled work shirt carries a separate raised collar. A tied
+            // scarf or bow replaces it, keeping the sleeves and shirt intact.
+            // Lay the separate collar flat under neckwear and coats.
+            if (!exposed || has_neckwear) && (is_shirt(&id) || id == "promenade_blouse") {
+                parts.truncate(if knits::block(&id) == "prison_top" { 2 } else { 1 });
+            }
+            if has_neckwear && camp {
+                parts.truncate(1);
+            } else if (has_neckwear || workcoat) && block == "prison_top" && trades::design(&id).is_some() {
+                parts.truncate(2);
+            }
+            if recut {
+                // The Mod collar needs cloth across the upper chest. Cut
+                // its armholes from the closed shirt and cache its own mask.
+                let high = id == "mod_blouse";
+                let (cache, opening) = if lapels {
+                    (&bake.promenade, bodices::Opening::Revere)
+                } else if high {
+                    (&bake.high_neck, bodices::Opening::High)
+                } else {
+                    (&bake.sleeveless, bodices::Opening::Scoop)
+                };
+                let pattern = cache.get_or_init(|| {
+                    let source = if high {
+                        bake.parts.get("uniform_shirt").and_then(|v| v.first())
+                            .ok_or("Missing high-neck block")?
+                    } else {
+                        &parts[0]
+                    };
+                    bodices::cut_opening(source.clone(), &neutral, faces, opening)
+                }).as_ref().map_err(Clone::clone)?;
+                let mut cut = pattern.cloth.clone();
+                cut.name = parts[0].name.clone();
+                cut.material = parts[0].material.clone();
+                parts[0] = cut;
+                hidden.extend(pattern.hidden.iter().copied());
+                fitted_pattern = Some((id.clone(), &pattern.cloth.positions));
+            }
+            if id == "heels" && deformation.is_some() {
+                for part in &mut parts {
+                    for [x, y, z] in &mut part.positions {
+                        let rear = ((1.31 - *z) / 1.22).clamp(0., 1.);
+                        let instep = (1. - ((*z - 0.83) / 0.96).abs()).max(0.);
+                        *x += (*x - 2.22 * x.signum()) * (0.26 * rear + 0.31 * instep);
+                        *z -= 0.12 * rear;
+                        *y += (*y + 8.13).max(0.) * (0.36 * rear + 0.21 * instep);
+                    }
+                }
+            }
+            // The open bolero still exposes the buttoned front. Cache the
+            // complete block before clipping its sleeves to the jacket.
+            if !recut && (exposed || (open && short && id == "jive_blouse"))
+                && is_bodice(&id) && block == "prison_top" {
+                let chest = bake.buttoned.get_or_init(|| bodices::placket(&parts[0], &neutral, faces))
+                    .as_ref().map_err(Clone::clone)?;
+                hidden.extend(chest.iter().copied());
+            }
+            if let Some(closed) = shell
+                && slots.get(id.as_str()) == Some(&"top")
+            {
+                let fitted_camp = id == "camp_shirt" && turned_collar;
+                let fitted_crew = id == "crew_tee" && (linen || festival);
+                outerwear::under_shell(&mut parts, closed, open, short, workcoat || fitted_camp || fitted_crew, camp || id == "camp_shirt");
+                if long_coat && !short_shirt(&id) {
+                    outerwear::tuck_behind_lapels(&mut parts);
+                }
+                let fitted_tank = id == "tank_top" && festival;
+                if fitted_camp || fitted_crew || fitted_tank {
+                    // Leave the outer garment to cover the back of the neck.
+                    // The crew tee sits farther under the shoulder than the
+                    // turned shirt. Tuck that corner behind the lapel.
+                    for top in parts.iter_mut().filter(|p| matches!(p.name.as_str(), "camp_shirt_0" | "crew_tee_0" | "tank_top_0")) {
+                        top.indices = top.indices.chunks_exact(3).filter(|tri| {
+                            tri.iter().all(|&i| {
+                                let [x, y, z] = top.positions[i as usize];
+                                // The narrow tank straps lie under the denim
+                                // shoulder. End them inside the front facing.
+                                if fitted_tank && y > 3.52 && x.abs() > 0.62 {
+                                    return false;
+                                }
+                                let back = if (fitted_crew || fitted_tank) && x.abs() > 0.65 { 0.68 } else { 0.42 };
+                                y < 4.5 || z > back
+                            })
+                        }).flatten().copied().collect();
+                    }
+                }
+                // Only the V between the lapels is visible above the
+                // fastening. Leave a seam allowance behind the button.
+                if layered_knit && pullover_trim(&id).is_some() {
+                    for part in &mut parts {
+                        part.indices = part.indices.chunks_exact(3)
+                            .filter(|tri| tri.iter().any(|&i| part.positions[i as usize][1] > 3.45))
+                            .flatten().copied().collect();
+                    }
+                    parts.retain(|p| !p.indices.is_empty());
+                }
+            } else if covered || params["studioOpenCoat"] == true {
+                knits::underneath_jacket(&id, &mut parts, params["studioOpenCoat"] == true);
+                parts.retain(|p| !p.indices.is_empty());
+            }
             let layer = match slots.get(id.as_str()).copied() {
                 Some("bottom") => 1,
                 Some("top") => 2,
@@ -829,7 +1254,17 @@ pub fn build_wardrobe_with_deformation(
             let adaptive = is_adaptive_stock_clothing(id.as_str(), slots.get(id.as_str()).copied());
             layers.extend(std::iter::repeat_n(layer, parts.len()));
             adaptive_clothing.extend(std::iter::repeat_n(adaptive, parts.len()));
-            out.parts.extend(parts.iter().cloned().map(|t| {
+            let start = out.parts.len();
+            if deformation.is_some() && slots.get(id.as_str()) == Some(&"feet") {
+                shoes = Some((
+                    start,
+                    parts
+                        .iter()
+                        .map(|t| t.positions.clone())
+                        .collect::<Vec<_>>(),
+                ));
+            }
+            out.parts.extend(parts.into_iter().map(|t| {
                 let transform =
                     rigid_transform(&lib.base.meta, &neutral, coords, t.rigid_joint.as_deref());
                 instantiate(
@@ -842,9 +1277,102 @@ pub fn build_wardrobe_with_deformation(
                     transform.as_ref(),
                 )
             }));
+            if outerwear::long_sleeves(&id) {
+                knits::compact(&mut out.parts[start + 1]);
+                // Only inherit the long shirt mask on the arm, never on
+                // the split front or at the neckline.
+                if let Some(mask) = bake.hidden_faces.get("uniform_shirt_long") {
+                    for &face in mask {
+                        let at = face as usize * 4;
+                        let quad = faces.get(at..at + 4).ok_or_else(|| format!("Invalid sleeve mask for {id}"))?;
+                        if quad.iter().all(|&i| {
+                            let [x,y,z] = neutral[i as usize];
+                            // Distance up the neutral forearm from the wrist.
+                            // Keep a margin of skin on the inside of the roll.
+                            let reach = (4.18 - x.abs()) * 0.55 + (y - 2.52) * 0.48
+                                + (1.60 - z) * 0.68;
+                            x.abs() > 1.76 && (!pushed || reach > 0.94)
+                        }) {
+                            hidden.insert(face);
+                        }
+                    }
+                }
+            }
+            // Opt adaptive stock clothing into the same bounded visible-body
+            // clearance pass used by imported clothing.  The wardrobe builder
+            // consumes this request after it constructs a current-body
+            // collider below; keeping it on the material leaves neutral
+            // construction and non-cartoon garments unchanged.
+            if adaptive && deformation.is_some() {
+                for part in &mut out.parts[start..] {
+                    // These baked seams transfer abruptly between limb bones.
+                    // Keep the repair specific to the affected cartoon garments.
+                    if matches!(outerwear::block(&id), "suit_jacket" | "baggy_jeans") {
+                        part.material["fitSkinWeightSmoothingIterations"] = json!(1);
+                    }
+                    part.material["cartoonStockClothing"] = json!(true);
+                    // Narrow armholes need room to move when the upper arm
+                    // rotates away from the torso. Leave room under jackets.
+                    let ease = if (is_bodice(&id) && exposed)
+                        || outerwear::long_sleeves(&id)
+                        || (id == "tank_top" && festival)
+                    {
+                        9.0
+                    } else {
+                        3.0
+                    };
+                    part.material["fitClearanceMm"] = json!(ease);
+                    part.material["fitMaxCorrectionMm"] = json!(40.0);
+                }
+            }
         }
-        if let Some(v) = bake.hidden_faces.get(&id) {
-            hidden.extend(v.iter().copied())
+        if id.ends_with("_skirt") && separates::block(&id) != id {
+            // The baked pencil mask only hides skin close to its original
+            // surface. Cull enclosed pelvis and proximal thigh quads under
+            // the closed yoke, leaving a full rim at waist and hem. Work in
+            // neutral body space so the mask follows the same anatomical
+            // landmarks across sizes and never includes the hanging hands.
+            for (index, quad) in faces.chunks_exact(4).enumerate() {
+                if quad.iter().all(|&v| {
+                    let [x, y, _] = neutral[v as usize];
+                    x.abs() < 2.04 && (-1.67..1.43).contains(&y)
+                }) {
+                    hidden.insert(index as u32);
+                }
+            }
+        }
+        if !recut && let Some(v) = bake.hidden_faces.get(footwear::period::block(block)) {
+            if let Some(length) = ankle(&id).or_else(|| separates::crop_length(&id)) {
+                // Keep both calves and a margin inside the turned cuff.
+                for &face in v {
+                    let start = face as usize * 4;
+                    let quad = faces.get(start..start + 4).ok_or_else(|| format!("Invalid hidden face for {id}"))?;
+                    if quad.iter().all(|&i| -neutral[i as usize][1] < length - 0.08) {
+                        hidden.insert(face);
+                    }
+                }
+            } else if open && matches!(slots.get(id.as_str()), Some(&"top" | &"jacket")) {
+                // Expose the inner shirt down the centre. Its original
+                // sleeve mask must stop at the new elbow-length cuff.
+                if v.iter().any(|&face| face as usize >= faces.len() / 4) {
+                    return Err(format!("Invalid hidden face for {id}"));
+                }
+                hidden.extend(v.iter().copied().filter(|&face| {
+                    faces[face as usize * 4..face as usize * 4 + 4]
+                        .iter()
+                        .all(|&i| {
+                            let [x, y, z] = neutral[i as usize];
+                            overshirts::beneath_sleeve(x, y)
+                                && (!outerwear::open(&id) || if short {
+                                    y > 2.45 && (z < 0.23 || x.abs() > 0.91)
+                                } else {
+                                    z < 0.23 || x.abs() > 0.91 || y < 0.1
+                                })
+                        })
+                }));
+            } else {
+                hidden.extend(v.iter().copied());
+            }
         }
         out.hides_hair |= matches!(
             id.as_str(),
@@ -854,7 +1382,314 @@ pub fn build_wardrobe_with_deformation(
     if let Some(deformation) = deformation {
         adapt_cartoon_clothing_offsets(&mut out.parts, &adaptive_clothing, coords, deformation);
     }
-    separate_layers(&mut out.parts, &layers, coords, &current_normals, faces);
+    // The silhouette is part of the cut even when the cartoon field is off.
+    for part in &mut out.parts {
+        if deformation.is_some() || part.name.ends_with("_skirt_0") {
+            crate::native_tailoring::drape_skirt(part, coords);
+        }
+    }
+    // Stock clothing is fitted before character assembly has produced its
+    // renderable Body part.  Build the complete current body collider here so
+    // adaptive cartoon proxy panels receive the same bounded 3 mm clearance
+    // as opted-in imported clothing.  This deliberately uses all base faces:
+    // wardrobe occlusion is resolved later and must not make hidden anatomy
+    // unavailable to the fit pass.
+    if deformation.is_some() {
+        let mut body_indices = Vec::with_capacity(faces.len() / 4 * 6);
+        for quad in faces.chunks_exact(4) {
+            body_indices.extend([quad[0], quad[1], quad[2]]);
+            if quad[3] != quad[2] {
+                body_indices.extend([quad[0], quad[2], quad[3]]);
+            }
+        }
+        let body = NativePart {
+            name: "Body".into(),
+            positions: coords.to_vec(),
+            indices: body_indices,
+            uvs: vec![],
+            refs: vec![],
+            ref_weights: vec![],
+            rigid_joint: None,
+            skin_weight_source_topology: None,
+            material: json!({}),
+        };
+        for part in &mut out.parts {
+            if part.material["cartoonStockClothing"] == true {
+                // The skirt silhouette must go through the same final body
+                // clearance as the rest of the garment.
+                crate::native_cloth::fit_custom_clothing_clearance(part, &body)?;
+            }
+        }
+    }
+    if let Some((start, originals)) = shoes {
+        footwear::shape(&mut out.parts[start..start + originals.len()], &originals);
+    }
+    if exposed {
+        for part in &mut out.parts {
+            bodices::fit_openings(part, coords, &current_normals, &neutral);
+            knits::ease_returns(part, &neutral, &current_normals);
+            if let Some(id) = part.name.strip_suffix("_0").filter(|id| pullover_trim(id).is_some()) {
+                let pattern = &bake.parts[knits::block(id)][0].positions;
+                knits::drape_pullover(part, pattern);
+            }
+        }
+    }
+    for part in &mut out.parts {
+        let rolled = part.name.strip_suffix("_0").and_then(ankle);
+        separates::fit_cuffs(part, coords, &current_normals, &neutral, rolled.is_some());
+        if layered_knit && let Some(id) = part.name.strip_suffix("_0") {
+            if outerwear::block(id) == "suit_jacket" {
+                // Let the lower front fall over the trouser waistband.
+                for (p, q) in part.positions.iter_mut().zip(&bake.parts["suit_jacket"][0].positions) {
+                    let hem = ((3.3 - q[1]) / 2.35).clamp(0., 1.)
+                        * ((2.5 - q[0].abs()) / 0.5).clamp(0., 1.)
+                        * (q[2] / 0.72).clamp(0., 1.);
+                    p[2] += 0.31 * hem + 0.08 * ((5.6 - q[1]) / 1.8).clamp(0., 1.)
+                        * ((2.5 - q[0].abs()) / 0.55).clamp(0., 1.) * (q[2] / 0.72).clamp(0., 1.);
+                    // The back panel follows the belt over the pelvis.
+                    let back = ((-q[2] - 0.15) / 0.55).clamp(0., 1.)
+                        * ((3.55 - q[1]) / 1.35).clamp(0., 1.)
+                        * ((2.48 - q[0].abs()) / 0.62).clamp(0., 1.);
+                    p[2] -= 0.11 * back;
+                    p[0] += 0.14 * hem * (q[0] / 1.2).clamp(-1., 1.);
+                }
+            } else if pullover_trim(id).is_some() {
+                // Keep the turned edge clear of the side of the neck.
+                for (point, refs) in part.positions.iter_mut().zip(&part.refs) {
+                    let i = refs[0] as usize;
+                    let [x, y, _] = neutral[i];
+                    let edge = ((y - 5.2) / 0.43).clamp(0., 1.) * ((1.4 - x.abs()) / 0.4).clamp(0., 1.);
+                    *point = (Vec3::from(*point) + current_normals[i] * (0.045 * edge)).to_array();
+                }
+            }
+        }
+        if part.name == "club_blazer_0" {
+            // Allow for the embroidered return on the inside of the cuff.
+            // Fit it to the forearm before the sleeve band is projected.
+            for (point, refs) in part.positions.iter_mut().zip(&part.refs) {
+                let i = refs[0] as usize;
+                let cuff = ((neutral[i][0].abs() - 3.25) / 0.55).clamp(0., 1.);
+                *point = (Vec3::from(*point) + current_normals[i] * (0.036 * cuff)).to_array();
+            }
+        }
+        if let Some(length) = part.name.strip_suffix("_0").and_then(|id| {
+            rolled.or_else(|| if separates::fitted_leg(id) { Some(7.) } else { separates::turned_length(id) })
+        }) {
+            separates::drape_legs(part, &bake.parts["trousers"][0].positions, length);
+        }
+    }
+    // Tuck the dress blouses into a raised skirt waist. Swap the two
+    // collision layers only while fitting the yoke. A belt or an outer
+    // garment still uses the original top and bottom slot assignments.
+    let tucked = out.parts.iter().any(|p| matches!(p.name.as_str(),
+        "regent_blouse_0" | "matinee_blouse_0" | "sundial_blouse_0" | "lilac_blouse_0"))
+        && out.parts.iter().any(|p| matches!(p.name.as_str(),
+            "regent_skirt_0" | "matinee_skirt_0" | "sundial_skirt_0" | "lilac_skirt_0"));
+    let tucked = tucked || dress_yoke.is_some();
+    if tucked {
+        // Keep the underwear inside both layers. It also uses the bottom slot.
+        let order: Vec<_> = layers.iter().zip(&out.parts).map(|(&layer, part)| match layer {
+            1 if part.name.ends_with("_skirt_0") => 2,
+            2 => 1,
+            _ => layer,
+        }).collect();
+        separate_layers(&mut out.parts, &order, coords, &current_normals, faces);
+        bodices::tuck(&mut out.parts, &neutral);
+    } else {
+        separate_layers(&mut out.parts, &layers, coords, &current_normals, faces);
+    }
+    if layered_knit && let Some(trousers) = out.parts.iter_mut().find(|p| p.name == "trousers_0") {
+        // The buttoned front lifts clear of the belt in a deep squat.
+        // Turn the concealed centre of the waistband up and in to cover
+        // the opening without lifting the coat in the layer fit above.
+        let waist = trousers.positions.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+        for [x, y, z] in &mut trousers.positions {
+            let rise = (*y - waist + 1.4).clamp(0., 1.)
+                * ((1.35 - x.abs()) / 0.65).clamp(0., 1.) * (*z / 0.82).clamp(0., 1.);
+            *y += 0.76 * rise;
+            *z -= 0.76 * rise;
+        }
+    }
+    overshirts::cinch(&mut out.parts, &layers, &bake, &neutral, tucked);
+    let belted_yoke = tucked && !layers.contains(&3) && out.parts.iter().any(|p| p.name == "belt_0");
+    outerwear::level_hems(&mut out.parts, &bake);
+    outerwear::drape(&mut out.parts, &layers, &effective["garmentStyles"])?;
+    // Lay stripes across the fitted rest pose. The neutral garment can
+    // change height unevenly across the chest and hips. Skinning then keeps
+    // this projection attached throughout the animation.
+    for part in &mut out.parts {
+        if let Some(tile) = part.material["pattern"].as_str().and_then(crate::native_texture::print_pitch) {
+            // The archived blocks share vertices across UV islands. A large
+            // motif would smear across the join. Mirror around the sides
+            // instead, keeping uninterrupted repeat spacing across the front.
+            let skirt = part.name.ends_with("_skirt_0");
+            part.uvs = part.positions.iter().enumerate().map(|(i, &[x, y, z])| {
+                let u = if skirt {
+                    // Use the ring before its folds, so a pleat actually
+                    // conceals part of a flower rather than stretching it.
+                    let ring = crate::native_tailoring::SKIRT_RING;
+                    let phase = (i % ring) as f32 / ring as f32;
+                    let angle = std::f32::consts::TAU * phase;
+                    let (sin, cos) = angle.sin_cos();
+                    // The free folds use sqrt(abs(cos)) for depth. Compensate
+                    // for the wider side panels without moving the print seam.
+                    let free = ((i / ring) as f32 - 5.).clamp(0., 4.) * 0.25;
+                    let z = cos.abs() + free * (cos.abs().sqrt() - cos.abs());
+                    -sin.atan2(z) * (6. / std::f32::consts::PI)
+                } else {
+                    let side = x.atan2((z - 0.23).abs() + 0.07);
+                    (0.69 * x + 0.63 * side) / tile
+                };
+                [u + 0.5, -y / tile]
+            }).collect();
+        }
+        if matches!(part.material["pattern"].as_str(), Some("bands" | "breton")) && !part.positions.is_empty() {
+            let (lo, hi) = part
+                .positions
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
+                    (lo.min(p[1]), hi.max(p[1]))
+                });
+            let height = (hi - lo).max(0.001);
+            part.uvs = part
+                .positions
+                .iter()
+                .map(|&[x, y, _]| [0.5 + x / (height * 3.), 0.08 + 0.75 * (hi - y) / height])
+                .collect();
+        }
+    }
+    let opened = overshirts::fit(
+        &mut out.parts,
+        &bake,
+        s(params, "restPose").is_some_and(|pose| pose.eq_ignore_ascii_case("T")),
+        pushed,
+    )?;
+    if let Some((_, pattern)) = fitted_pattern.as_ref().filter(|(id, _)| id == "promenade_blouse") {
+        bodices::lapels(&mut out.parts, pattern, &bake.parts["prison_top"][0], params, None);
+    }
+    if exposed && !has_neckwear
+        && let Some(id) = out.parts.iter().find_map(|part| {
+            let cut = trades::design(part.name.strip_suffix("_1")?)?;
+            cut.camp_collar(&effective["garmentStyles"][cut.id]).then_some(cut.id)
+        })
+    {
+        let source = &bake.parts["uniform_shirt"][0];
+        bodices::lapels(&mut out.parts, &source.positions, source, params, Some(id));
+    }
+    if turned_collar {
+        overshirts::camp_collar(&mut out.parts, params);
+    }
+    // Project artwork only after the garment has reached its final fitted shape.
+    // The vest exposes the shirt on both arms. Use the fitted top's dye,
+    // including a top supplied by a paired outfit with no explicit override.
+    let shirt_dye = out.parts.iter().zip(&layers)
+        .find(|(p, layer)| **layer == 2 && p.name.ends_with("_0"))
+        .and_then(|(p, _)| p.material["color"].as_str())
+        .unwrap_or("#fff2d4").to_owned();
+    let mut panels: Vec<_> = out
+        .parts
+        .iter_mut()
+        .filter_map(|part| {
+            let name = part.name.clone();
+            let id = name.strip_suffix("_0")?;
+            // These two panels carry only the sewn belt and buckle.
+            if belted_yoke && matches!(id, "matinee_skirt" | "lilac_skirt") {
+                return None;
+            }
+            let template = bake.parts.get(block_for(id).unwrap_or_else(|| outerwear::block(id)))?.first()?;
+            let mut panel = crate::native_tailoring::panel(
+                id,
+                if outerwear::open(id) {
+                    opened.as_deref()?
+                } else if let Some((_, pattern)) = fitted_pattern.as_ref().filter(|(name, _)| name == id) {
+                    pattern
+                } else {
+                    &template.positions
+                },
+                part,
+                &effective["garmentStyles"][id],
+            )?;
+            if s(params, "detail") == Some("low") || cfg!(any(target_os = "android", target_os = "ios")) {
+                let original = panel.indices.len();
+                crate::native_tailoring::trim_transparent(&mut panel);
+                if panel.indices.is_empty() {
+                    return None;
+                }
+                if panel.indices.len() < original {
+                    knits::compact(&mut panel);
+                }
+            }
+            if panel.material["coatCut"].is_string() {
+                panel.material["shirtDye"] = json!(shirt_dye);
+            }
+            if id == "letter_jacket" || panel.material["coatCut"].is_string() {
+                // The coloured sleeves now belong to the tailoring mesh.
+                knits::compact(part);
+            }
+            // Set this after generating the shared coverage mask, so taking
+            // off a scarf can always restore the original embroidery.
+            if has_neckwear && matches!(id, "chef_jacket" | "forge_apron" | "inn_apron" | "pastry_apron") {
+                panel.material["hideKerchief"] = json!(true);
+            }
+            if belted_yoke && id.ends_with("_skirt") {
+                panel.material["hideWaistTrim"] = json!(true);
+            }
+            Some(panel)
+        })
+        .collect();
+    if covered || shell.is_some() || fitted_pattern.is_some() {
+        for (part, layer) in out.parts.iter_mut().zip(&layers) {
+            if knits::cut_part(part) || (shell.is_some() && *layer == 2) {
+                knits::compact(part);
+            }
+        }
+    }
+    for part in &mut out.parts {
+        if let Some(length) = part.name.strip_suffix("_0").and_then(|id| ankle(id).or_else(|| separates::turned_length(id))) {
+            separates::turn_cuffs(part, &bake.parts["trousers"][0].positions, length)?;
+        }
+    }
+    let hems: Vec<_> = out
+        .parts
+        .iter_mut()
+        .filter_map(|part| separates::hem(part, &effective["garmentStyles"]))
+        .collect();
+    if let Some(upper) = out.parts.iter().find(|p| p.name == "go_go_boots_0") {
+        // Measure the trouser opening after the cuff has been turned.
+        // Skirts and shorts leave the complete shaft visible.
+        let hem = out.parts.iter().filter(|part| {
+            part.name.strip_suffix("_0").is_some_and(|id| {
+                slots.get(id) == Some(&"bottom") && id != "briefs" && !id.contains("skirt")
+            })
+        }).flat_map(|part| part.indices.iter().map(|&i| part.positions[i as usize][1]))
+            .reduce(f32::min);
+        let shafts = footwear::boots::fit(
+            upper, &lib.base.meta, coords, lib.base.arrays["regions"].u8()?,
+            faces, &mut hidden, &effective, hem,
+        )?;
+        if let Some(hem) = hem.filter(|&y| shafts[0].positions.iter().any(|p| p[1] > y - 0.08)) {
+            for part in out.parts.iter_mut().chain(panels.iter_mut()) {
+                let id = part.name.strip_prefix("tailoring:").or_else(|| part.name.strip_suffix("_0"));
+                if id.is_some_and(|id| slots.get(id) == Some(&"bottom") && id != "briefs" && !id.contains("skirt"))
+                    && part.positions.iter().any(|p| p[1] < hem + 0.8) {
+                    footwear::boots::ease_hem(part, &shafts[0]);
+                }
+            }
+        }
+        out.parts.extend(shafts);
+    }
+    let shoe_trim = footwear::period::finish(&mut out.parts, &effective);
+    if let Some(hood) = out.parts.iter().find_map(hoods::fold) {
+        out.parts.push(hood);
+    }
+    if let Some(id) = gloves::selected(params) {
+        gloves::seat_watches(&mut out.parts, &bake, &lib.base.meta, &neutral, faces, coords, params)?;
+        out.parts.extend(gloves::build(&bake, &lib.base.meta, coords, &current_normals, params, id)?);
+        hidden.extend(bake.hidden_faces.get("gloves").ok_or("missing glove mask")?.iter().copied());
+    }
+    out.parts.extend(shoe_trim);
+    out.parts.extend(hems);
+    out.parts.extend(panels);
     if s(params, "facialHair").is_some_and(|s| s == "stubble" || s == "mustache_stubble") {
         if let Some(part) = tattoo_part(
             lib,
@@ -884,6 +1719,25 @@ pub fn build_wardrobe_with_deformation(
     if s(params, "vehicle") == Some("bicycle") {
         out.parts.push(bicycle(coords));
     }
+    if let Some(closed) = shell.or(stock_suit.then_some(false)) {
+        // The stock masks leave the sides of the ribcage visible under
+        // roomy sleeves. Keep the V, wrists, neck and lower hem exposed.
+        for (index, quad) in faces.chunks_exact(4).enumerate() {
+            if quad.iter().all(|&v| {
+                let [x, y, z] = neutral[v as usize];
+                (1.65..5.48).contains(&y)
+                    && (!short || y > 2.45)
+                    && if open {
+                        overshirts::beneath_sleeve(x, y)
+                    } else {
+                        x.abs() < 3.42
+                    }
+                    && (closed || x.abs() > 0.88 || z < 0.12)
+            }) {
+                hidden.insert(index as u32);
+            }
+        }
+    }
     // Keep a one-face rim of skin beneath garment edges. Garments are offset
     // from the body surface, so deleting skin right up to an open hem leaves
     // a visible slit between the two meshes, even with an exact coverage mask.
@@ -898,6 +1752,7 @@ pub fn build_wardrobe_with_deformation(
             .get(index as usize * 4..index as usize * 4 + 4)
             .is_some_and(|face| face.iter().all(|vertex| !exposed_vertices.contains(vertex)))
     });
+    earrings::fit(&mut out.parts, params)?;
     out.hidden_faces = hidden.into_iter().collect();
     Ok(out)
 }
@@ -906,6 +1761,33 @@ pub fn build_wardrobe_with_deformation(
 mod tests {
     use super::*;
     use crate::{ara::AraRecipe, native_morph::apply_targets};
+
+    #[test]
+    fn wardrobe_ids_resolve_to_one_design() {
+        let catalog = crate::ara::native_catalog();
+        for list in ["garments", "outfit_sets"] {
+            let mut ids = BTreeSet::new();
+            for item in catalog[list].as_array().unwrap() {
+                let id = item["id"].as_str().unwrap();
+                assert!(ids.insert(id), "duplicate {list} id {id}");
+            }
+        }
+        for field in catalog["fields"].as_array().unwrap() {
+            let mut ids = BTreeSet::new();
+            if let Some(choices) = field["choices"].as_array() {
+                for item in choices {
+                    if let Some(id) = item["id"].as_str() {
+                        assert!(ids.insert(id), "duplicate {} choice {id}", field["id"]);
+                    }
+                }
+            }
+        }
+        let mut panels = BTreeSet::new();
+        use crate::native_tailoring::{TOPS, BOTTOMS, JACKETS};
+        for id in TOPS.iter().chain(BOTTOMS).chain(JACKETS) {
+            assert!(panels.insert(id), "duplicate tailoring panel {id}");
+        }
+    }
 
     #[test]
     fn briefs_stay_outside_the_female_body_at_their_direct_references() {
@@ -995,6 +1877,40 @@ mod tests {
             direct_refs > 100,
             "fixture must exercise proxy direct references"
         );
+    }
+
+    #[test]
+    fn invalid_inner_shirt_triangles_are_rejected_before_fitting() {
+        let mut bake = json!({"parts":{"shirt":[{
+            "name":"shirt_0","positions":[[0,0,0],[0,1,0],[1,0,0]],
+            "indices":[0,1,2], "uvs":[], "refs":[], "weights":[], "material":{}
+        }]}});
+        assert!(decode_bake(bake.to_string().as_bytes(), 3).is_ok());
+        for indices in [json!([0, 1]), json!([0, 1, 999])] {
+            bake["parts"]["shirt"][0]["indices"] = indices;
+            let err = decode_bake(bake.to_string().as_bytes(), 3).err().unwrap();
+            assert!(err.contains("shirt_0"), "{err}");
+        }
+    }
+
+    #[test]
+    fn reject_stale_trouser_bindings_before_fitting_cuffs() {
+        let bake = json!({"parts":{"trousers":[{
+            "name":"trousers_0","positions":[[0,0,0]],
+            "indices":[], "uvs":[], "refs":[[3,0,0]], "weights":[[1,0,0]], "material":{}
+        }]}});
+        let err = decode_bake(bake.to_string().as_bytes(), 3).err().unwrap();
+        assert!(err.contains("binding for trousers_0"), "{err}");
+    }
+
+    #[test]
+    fn reject_incomplete_bindings_before_projecting_a_vest() {
+        let bake = json!({"parts":{"uniform_shirt":[{
+            "name":"uniform_shirt_0","positions":[[0,0,0],[0,1,0],[1,0,0]],
+            "indices":[0,1,2], "uvs":[], "refs":[[0,0,0]], "weights":[], "material":{}
+        }]}});
+        let err = decode_bake(bake.to_string().as_bytes(), 3).err().unwrap();
+        assert!(err.contains("bindings for uniform_shirt_0"), "{err}");
     }
 
     fn test_part(position: [f32; 3], weights: [f32; 3]) -> NativePart {

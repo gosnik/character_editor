@@ -42,8 +42,12 @@ fn main() {
             eprintln!("Native assets: {e}");
             std::process::exit(1)
         });
-    App::new()
-        .insert_resource(native)
+    let mut app = App::new();
+    if std::env::var_os("HUMAN_EDITOR_SMOKE").is_some() {
+        // Batch captures must keep advancing even when another preview owns focus.
+        app.insert_resource(bevy::winit::WinitSettings::continuous());
+    }
+    app.insert_resource(native)
         .insert_resource(library)
         .insert_resource(ClearColor(Color::srgb(0.035, 0.046, 0.065)))
         .add_plugins(
@@ -77,6 +81,7 @@ fn smoke_capture(
     mut instances: Query<&mut human_editor::native_runtime::NativeInstance>,
     mut frames: Local<u32>,
     mut configured: Local<bool>,
+    mut smoke_started: Local<Option<std::time::Instant>>,
     mut shapes: Query<&mut human_editor::CharacterShape>,
     mut view: ResMut<human_editor::editor::EditorState>,
     visuals: Query<
@@ -90,6 +95,10 @@ fn smoke_capture(
     let Ok(path) = std::env::var("HUMAN_EDITOR_SMOKE") else {
         return;
     };
+    let started = *smoke_started.get_or_insert_with(std::time::Instant::now);
+    if started.elapsed().as_secs() > 90 {
+        panic!("smoke capture timed out waiting for matching character/clip and rendered frames");
+    }
     if !*configured {
         let preset = std::env::var("HUMAN_EDITOR_SMOKE_PRESET").ok();
         let clip = std::env::var("HUMAN_EDITOR_SMOKE_CLIP").ok();

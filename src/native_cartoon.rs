@@ -2,6 +2,127 @@
 //! `cartoon_hm08/cartoon.pack` offsets applied in `native_character`.
 use serde_json::{Value, json};
 
+/// Shared choice labels and recipe values for the cartoon skin atlas.
+pub type ColourOptions = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+pub const FIBRE_FINISHES: &[(&str, &str)] = &[
+    ("Natural","natural"), ("Velvet","velvet"), ("Silk","silk"), ("Salt & pepper","pepper"), ("Frost","frost"),
+];
+pub const BROW_OPTIONS: &[ColourOptions] = &[
+    ("Brow fullness", "studioBrowDensity", &[
+        ("Natural", "natural"), ("Fine", "fine"), ("Full", "full"),
+        ("Brushed", "brushed"), ("Plush", "plush"),
+    ]),
+    ("Inner brow", "studioInnerBrow", &[
+        ("Natural", "natural"), ("Soft", "soft"), ("Raised", "raised"),
+    ]),
+];
+pub const COMPLEXION: &[ColourOptions] = &[
+    (
+        "Cheeks",
+        "studioFlush",
+        &[
+            ("Natural", "natural"),
+            ("Soft", "soft"),
+            ("Rosy", "rosy"),
+            ("Sun-kissed", "sun"),
+        ],
+    ),
+    (
+        "Freckles",
+        "studioFreckles",
+        &[("None", "none"), ("Light", "light"), ("Full", "full")],
+    ),
+    (
+        "Lid colour",
+        "studioLids",
+        &[
+            ("Bare", "bare"),
+            ("Sable", "sable"),
+            ("Copper", "copper"),
+            ("Plum", "plum"),
+            ("Teal", "teal"),
+        ],
+    ),
+    (
+        "Lid intensity",
+        "studioLidIntensity",
+        &[("Soft", "soft"), ("Sheer", "sheer"), ("Bold", "bold")],
+    ),
+    (
+        "Lip tint",
+        "studioLips",
+        &[
+            ("Natural", "natural"),
+            ("Peach", "peach"),
+            ("Rose", "rose"),
+            ("Berry", "berry"),
+        ],
+    ),
+];
+
+/// The level stays in the recipe while the player tries a bare lid.
+pub fn show_complexion_control(params: &Value, key: &str) -> bool {
+    key != "studioLidIntensity" || params["studioLids"].as_str().is_some_and(|v| v != "bare")
+}
+
+/// Shared choice labels and recipe values for the cartoon eye atlas.
+pub const EYE_OPTIONS: &[ColourOptions] = &[
+    (
+        "Iris size",
+        "studioIrisSize",
+        &[("Natural", "natural"), ("Small", "small"), ("Large", "large")],
+    ),
+    (
+        "Pupil",
+        "studioPupil",
+        &[("Natural", "natural"), ("Narrow", "narrow"), ("Wide", "wide")],
+    ),
+    (
+        "Eye shine",
+        "studioEyeShine",
+        &[("Natural", "natural"), ("Soft", "soft"), ("Bright", "bright")],
+    ),
+    (
+        "Iris depth",
+        "studioIrisDepth",
+        &[("Natural", "natural"), ("Deep", "deep"), ("Luminous", "luminous")],
+    ),
+    (
+        "Catchlight",
+        "studioCatchlight",
+        &[("Round", "round"), ("Window", "window"), ("Twin", "twin")],
+    ),
+];
+
+/// Both full assembly and a portrait-only edit must bake identical materials.
+pub(crate) fn portrait_material(name: &str, material: &mut Value, params: &Value) {
+    if name == "Body" {
+        material["studioCavity"] = json!(params["studioFace"] == true);
+        for &(_, key, _) in COMPLEXION {
+            if let Some(value) = params[key].as_str() {
+                material[key] = json!(value);
+            } else if let Some(map) = material.as_object_mut() {
+                map.remove(key);
+            }
+        }
+    } else if name == "Eyebrows" {
+        material["studioBrowDensity"] =
+            json!(params["studioBrowDensity"].as_str().unwrap_or("natural"));
+        if let Some(dye) = params["studioBrowColour"].as_str() {
+            material["studioBrowColour"] = json!(dye);
+            material["color"] = json!("#ffffff");
+        }
+    } else if name == "Eyes" {
+        for &(_, key, options) in EYE_OPTIONS {
+            material[key] = json!(params[key].as_str().unwrap_or(options[0].1));
+        }
+    }
+}
+
 /// Cartoon look for one built part: which texture pass it gets (see
 /// `native_texture::cartoon_texture`) and its softened material.
 pub fn stylise_part(name: &str, material: &mut Value, strength: f32) {
@@ -14,6 +135,19 @@ pub fn stylise_part(name: &str, material: &mut Value, strength: f32) {
         "Teeth" | "Tongue" => return,
         _ => "",
     };
+    // Preserve the small, bright highlights on metal and polished stones.
+    if material["studioJewellery"] == true {
+        return;
+    }
+    if material["pattern"] == "studio_fibre" {
+        material["roughness"] = json!(match material["studioFinish"].as_str() {
+            Some("silk") => 0.41,
+            Some("velvet") => 0.79,
+            _ if material["studioFibre"] == "cap" => 0.75,
+            _ => 0.60,
+        });
+        return;
+    }
     if kind != "eyes" {
         soften_material(material, strength);
     }

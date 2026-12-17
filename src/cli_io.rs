@@ -96,8 +96,27 @@ pub fn set(recipe: &mut AraRecipe, assignment: &str) -> Result<(), String> {
     let mut root = serde_json::to_value(&*recipe).map_err(|e| e.to_string())?;
     let parts = assignment_path(name)?;
     set_path(&mut root, &parts, value)?;
-    let changed: AraRecipe =
+    let mut changed: AraRecipe =
         serde_json::from_value(root).map_err(|e| format!("invalid assignment {name}: {e}"))?;
+    if parts.len() == 2 && parts[0] == "params"
+        && matches!(parts[1].as_str(), "outfit" | "top" | "bottom" | "jacket")
+    {
+        let schema = native_catalog();
+        if let Some(pair) = schema["outfit_sets"].as_array().unwrap().iter()
+            .find(|s| s["paired"] == true && s["id"] == changed.params["outfit"])
+        {
+            if parts[1] == "outfit" {
+                changed.wear_pair(pair)?;
+            } else {
+                // A direct edit to a component splits the set, including for
+                // recipes that only stored its ID.
+                let replacement = changed.params[&parts[1]].clone();
+                changed.wear_pair(pair)?;
+                changed.params[&parts[1]] = replacement;
+                changed.params["outfit"] = Value::String("none".into());
+            }
+        }
+    }
     validate(&changed)?;
     *recipe = changed;
     Ok(())
@@ -201,6 +220,17 @@ fn read_bounded(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "input is not UTF-8".into())
 }
 
+fn garment_style_field(id: &str, field: &str) -> bool {
+    matches!(field, "color" | "color2" | "pattern" | "trimColor")
+        || (matches!(field, "shirtCut" | "shirtPattern" | "shirtAccent")
+            && crate::native_wardrobe::trades::design(id).is_some_and(|c| c.interchangeable()))
+        || (field == "coatCut" && id == "guild_coat")
+        || (field == "sleeves" && crate::native_wardrobe::adjustable_sleeves(id))
+        || (id == crate::native_wardrobe::neckwear::PENDANT && field == "length")
+        || (matches!(id, "goggles" | crate::native_wardrobe::neckwear::trail::ID) && field == "lensColor")
+        || (field == "finish" && crate::native_tailoring::supported(id))
+}
+
 fn strict_against_catalog(recipe: &AraRecipe, schema: &Value) -> Result<(), String> {
     let defaults = schema["defaults"]
         .as_object()
@@ -234,11 +264,41 @@ fn strict_against_catalog(recipe: &AraRecipe, schema: &Value) -> Result<(), Stri
             .ok_or_else(|| format!("invalid garment style: {id}"))?;
         if let Some(field) = style
             .keys()
-            .find(|field| !matches!(field.as_str(), "color" | "color2" | "pattern"))
+            .find(|field| !garment_style_field(id, field))
         {
             return Err(format!("unknown garment style field: {id}.{field}"));
         }
-        for color in ["color", "color2"] {
+        for (key, choices) in [
+            ("shirtCut", crate::native_wardrobe::trades::SHIRT_CUTS),
+            ("shirtPattern", crate::native_wardrobe::trades::SHIRT_PATTERNS),
+        ] {
+            if let Some(value) = style.get(key)
+                && !value.as_str().is_some_and(|v| choices.contains(&v))
+            {
+                return Err(format!("invalid shirt choice: {id}.{key}"));
+            }
+        }
+        if let Some(value) = style.get("length")
+            && !matches!(value.as_str(), Some("short" | "classic" | "long"))
+        {
+            return Err(format!("invalid pendant length: {id}.length"));
+        }
+        if let Some(value) = style.get("coatCut")
+            && !matches!(value.as_str(), Some("classic" | "vest" | "strap"))
+        {
+            return Err(format!("invalid coat cut: {id}.coatCut"));
+        }
+        if let Some(value) = style.get("sleeves") {
+            if !matches!(value.as_str(), Some("full" | "pushed")) {
+                return Err(format!("invalid sleeve length: {id}.sleeves"));
+            }
+        }
+        if let Some(value) = style.get("finish") {
+            if !matches!(value.as_str(), Some("plain" | "tailored" | "contrast")) {
+                return Err(format!("invalid garment finish: {id}.finish"));
+            }
+        }
+        for color in ["color", "color2", "trimColor", "lensColor", "shirtAccent"] {
             if let Some(value) = style.get(color) {
                 if !value.as_str().is_some_and(valid_color) {
                     return Err(format!("invalid garment style color: {id}.{color}"));
@@ -409,7 +469,7 @@ fn set_path(root: &mut Value, parts: &[String], value: Value) -> Result<(), Stri
             if !garment_ids(&schema).contains(id) {
                 return Err(format!("unknown garment style: {id}"));
             }
-            if !["color", "color2", "pattern"].contains(&field.as_str()) {
+            if !garment_style_field(id, field) {
                 return Err(format!("unknown garment style field: {id}.{field}"));
             }
         }
@@ -437,6 +497,18 @@ fn set_path(root: &mut Value, parts: &[String], value: Value) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_a_paired_outfit_keeps_the_other_piece() {
+        let mut recipe = AraRecipe::default();
+        set(&mut recipe, "outfit=deco_dress").unwrap();
+        assert_eq!(recipe.params["top"], "deco_blouse");
+        assert_eq!(recipe.params["bottom"], "deco_skirt");
+        set(&mut recipe, "top=crew_tee").unwrap();
+        assert_eq!(recipe.params["outfit"], "none");
+        assert_eq!(recipe.params["bottom"], "deco_skirt");
+        assert_eq!(recipe.params["top"], "crew_tee");
+    }
 
     #[test]
     fn all_catalog_presets_pass_strict_validation() {

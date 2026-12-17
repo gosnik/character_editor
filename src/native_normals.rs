@@ -1,50 +1,119 @@
-//! Area-weighted normals with canonical body vertices shared across UV seams.
+//! Fitted cornea normals and area-weighted surfaces with shared UV seams.
 use crate::native_character::NativePart;
 use bevy::prelude::Vec3;
 use std::collections::HashMap;
 
 pub fn surface_normals(part: &NativePart, positions: &[[f32; 3]]) -> Vec<[f32; 3]> {
-    let mut sums = vec![Vec3::ZERO; positions.len()];
-    let mut groups = Vec::with_capacity(positions.len());
-    let mut canonical = HashMap::new();
-    let smooth_custom_uv_seams =
-        part.name.starts_with("custom:") && part.material["smoothUvSeams"].as_bool() == Some(true);
-    for index in 0..positions.len() {
-        // Body UV copies share reference weights and their original position.
-        // Explicitly opted-in custom garments use the same exact key to smooth
-        // imported UV-island copies. Do not weld cards or hard-edge assets by
-        // default: their material must opt in with smoothUvSeams: true.
-        let group = if (part.name == "Body" || smooth_custom_uv_seams)
-            && index < part.refs.len()
-            && index < part.ref_weights.len()
-        {
-            let key = (
-                part.refs[index],
-                part.ref_weights[index].map(f32::to_bits),
-                part.positions[index].map(f32::to_bits),
-            );
-            *canonical.entry(key).or_insert(index)
-        } else {
-            index
-        };
-        groups.push(group);
+    NormalGroups::new(part).evaluate(&part.indices, positions)
+}
+
+/// UV copies are determined by the fitted rest mesh. The same mapping
+/// applies through all skin poses and morphs until a new mesh is built.
+pub(crate) enum NormalGroups {
+    Surface,
+    Welded(Box<[u32]>),
+    Cornea {
+        poles: [[usize; 2]; 2],
+        sides: Box<[bool]>,
+    },
+}
+
+impl NormalGroups {
+    pub(crate) fn new(part: &NativePart) -> Self {
+        // The atlas sits on a recessed iris. Shade it through the smooth
+        // outer dome without putting another transparent shell over the lids.
+        // Choose the poles on the fitted mesh, before any head rotation.
+        if part.name == "Eyes" && part.material["cartoonKind"] == "eyes" {
+            let mut poles = [[None; 2]; 2];
+            for &index in &part.indices {
+                let i = index as usize;
+                let [x, y, _] = part.positions[i];
+                let [bottom, top] = &mut poles[usize::from(x > 0.)];
+                if bottom.is_none_or(|j: usize| y < part.positions[j][1]) {
+                    *bottom = Some(i);
+                }
+                if top.is_none_or(|j: usize| y > part.positions[j][1]) {
+                    *top = Some(i);
+                }
+            }
+            if let [[Some(a), Some(b)], [Some(c), Some(d)]] = poles
+                && a != b && c != d
+            {
+                return Self::Cornea {
+                    poles: [[a, b], [c, d]],
+                    sides: part.positions.iter().map(|p| p[0] > 0.).collect(),
+                };
+            }
+        }
+        let smooth_custom = part.name.starts_with("custom:")
+            && part.material["smoothUvSeams"].as_bool() == Some(true);
+        if part.name != "Body" && !smooth_custom {
+            return Self::Surface;
+        }
+        let mut canonical = HashMap::with_capacity(part.positions.len());
+        let groups = (0..part.positions.len())
+            .map(|index| {
+                let (Some(reference), Some(weights)) =
+                    (part.refs.get(index), part.ref_weights.get(index))
+                else {
+                    return index as u32;
+                };
+                let key = (
+                    *reference,
+                    weights.map(f32::to_bits),
+                    part.positions[index].map(f32::to_bits),
+                );
+                *canonical.entry(key).or_insert(index as u32)
+            })
+            .collect();
+        Self::Welded(groups)
     }
-    for triangle in part.indices.chunks_exact(3) {
-        let [a, b, c] = [
-            triangle[0] as usize,
-            triangle[1] as usize,
-            triangle[2] as usize,
-        ];
-        let normal = (Vec3::from(positions[b]) - Vec3::from(positions[a]))
-            .cross(Vec3::from(positions[c]) - Vec3::from(positions[a]));
-        for index in [a, b, c] {
-            sums[groups[index]] += normal;
+
+    pub(crate) fn evaluate(&self, indices: &[u32], positions: &[[f32; 3]]) -> Vec<[f32; 3]> {
+        let mut sums = vec![[0.; 3]; positions.len()];
+        self.write(indices, positions, &mut sums);
+        sums
+    }
+
+    pub(crate) fn write(&self, indices: &[u32], positions: &[[f32; 3]], sums: &mut [[f32; 3]]) {
+        let groups = match self {
+            Self::Surface => None,
+            Self::Welded(groups) => Some(groups),
+            Self::Cornea { poles, sides } => {
+                // The poles are outside the moving iris. Following their
+                // posed midpoint keeps highlights stable through gaze shifts.
+                let centres = poles.map(|[a, b]| {
+                    (Vec3::from(positions[a]) + Vec3::from(positions[b])) * 0.5
+                });
+                for ((normal, &p), &side) in sums.iter_mut().zip(positions).zip(sides.iter()) {
+                    *normal = (Vec3::from(p) - centres[usize::from(side)]).normalize_or_zero().to_array();
+                }
+                return;
+            }
+        };
+        sums.fill([0.; 3]);
+        for triangle in indices.chunks_exact(3) {
+            let [a, b, c] = [
+                triangle[0] as usize,
+                triangle[1] as usize,
+                triangle[2] as usize,
+            ];
+            let normal = (Vec3::from(positions[b]) - Vec3::from(positions[a]))
+                .cross(Vec3::from(positions[c]) - Vec3::from(positions[a]));
+            for index in [a, b, c] {
+                let group = groups.map_or(index, |groups| groups[index] as usize);
+                sums[group] = (Vec3::from(sums[group]) + normal).to_array();
+            }
+        }
+        for value in sums.iter_mut() {
+            *value = Vec3::from(*value).normalize_or_zero().to_array();
+        }
+        if let Some(groups) = groups {
+            for (index, &group) in groups.iter().enumerate() {
+                sums[index] = sums[group as usize];
+            }
         }
     }
-    groups
-        .into_iter()
-        .map(|group| sums[group].normalize_or_zero().to_array())
-        .collect()
 }
 
 #[cfg(test)]
@@ -71,6 +140,31 @@ mod tests {
             rigid_joint: None,
             skin_weight_source_topology: None,
             material,
+        }
+    }
+
+    #[test]
+    fn cornea_follows_a_turned_head_and_each_moving_iris() {
+        // After a quarter turn and translation, both eyes lie on the same
+        // side of world X. The two centres must still follow their own poles.
+        let mut part = uv_seam_part("Eyes", serde_json::json!({"cartoonKind": "eyes"}));
+        let centres = [-Vec3::X * 2., Vec3::X * 2.];
+        for (eye, centre) in part.positions.chunks_exact_mut(3).zip(centres) {
+            eye.copy_from_slice(&[centre - Vec3::Y, centre + Vec3::Y, centre + Vec3::Z].map(|v| v.to_array()));
+        }
+        let groups = NormalGroups::new(&part);
+        let turn = bevy::prelude::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let mut posed = part.positions.clone();
+        for (i, p) in posed.iter_mut().enumerate() {
+            let look = if i % 3 == 2 { Vec3::X * 0.16 } else { Vec3::ZERO };
+            *p = (turn * (Vec3::from(*p) + look) + Vec3::splat(5.)).to_array();
+        }
+        let normals = groups.evaluate(&part.indices, &posed);
+        for eye in normals.chunks_exact(3) {
+            let expected = [-Vec3::Y, Vec3::Y, (Vec3::Z + Vec3::X * 0.16).normalize()];
+            for (&normal, direction) in eye.iter().zip(expected) {
+                assert!((Vec3::from(normal) - turn * direction).length() < 1.0e-5);
+            }
         }
     }
 

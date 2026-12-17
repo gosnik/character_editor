@@ -474,6 +474,29 @@
       "eyeSquintRight": 0.3,
       "eyeBlinkLeft": 0.16,
       "eyeBlinkRight": 0.16
+    },
+    "curious": {
+      "browOuterUpLeft": 0.85,
+      "browOuterUpRight": 0.15,
+      "eyeWideLeft": 0.4,
+      "eyeSquintRight": 0.22,
+      "mouthSmile": 0.26,
+      "jawOpen": 0.08
+    },
+    "sleepy": {
+      "eyeBlinkLeft": 0.78,
+      "eyeBlinkRight": 0.78,
+      "browInnerUp": 0.28,
+      "jawOpen": 0.16,
+      "mouthPucker": 0.22
+    },
+    "skeptical": {
+      "browDownLeft": 0.62,
+      "browOuterUpRight": 0.72,
+      "eyeSquintLeft": 0.48,
+      "eyeBlinkRight": 0.12,
+      "mouthPress": 0.5,
+      "mouthFrown": 0.2
     }
   },
   "reference_commit": "a4947ffdd14acf2ff018cb3568c941595f86d86e",
@@ -1048,7 +1071,7 @@
         },
         {
           "id": "bluegreen",
-          "name": "Bluegreen",
+          "name": "Blue-green",
           "tags": [],
           "material": {
             "name": "Eyebluegreen",
@@ -1108,7 +1131,7 @@
         },
         {
           "id": "brownlight",
-          "name": "Brownlight",
+          "name": "Light brown",
           "tags": [],
           "material": {
             "name": "Eye_brownlight",
@@ -1123,7 +1146,7 @@
         },
         {
           "id": "deepblue",
-          "name": "Deepblue",
+          "name": "Deep blue",
           "tags": [],
           "material": {
             "name": "Eye_deepblue",
@@ -1183,7 +1206,7 @@
         },
         {
           "id": "lightblue",
-          "name": "Lightblue",
+          "name": "Light blue",
           "tags": [],
           "material": {
             "name": "Eye_lightblue",
@@ -1651,6 +1674,18 @@
         {
           "id": "determined",
           "name": "determined"
+        },
+        {
+          "id": "curious",
+          "name": "curious"
+        },
+        {
+          "id": "sleepy",
+          "name": "sleepy"
+        },
+        {
+          "id": "skeptical",
+          "name": "skeptical"
         }
       ]
     },

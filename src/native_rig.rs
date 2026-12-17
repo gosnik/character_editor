@@ -31,6 +31,13 @@ pub struct NativeBone {
     pub rotation: Quat,
 }
 
+#[derive(Clone, Debug)]
+struct SupportPoint {
+    rest: Vec3,
+    joints: [u16; 4],
+    weights: [f32; 4],
+}
+
 /// A character-specific rig. Positions passed to [`NativeRig::skin_positions`]
 /// are already in metres and grounded, as are the bone heads and tails.
 #[derive(Clone, Debug)]
@@ -40,6 +47,9 @@ pub struct NativeRig {
     pub bones: Vec<NativeBone>,
     base_joints: Vec<[u16; 4]>,
     base_weights: Vec<[f32; 4]>,
+    // Scoped to this assembled character. The suit and its stitched detail
+    // share one weight solve before conversion into the selected rest pose.
+    suit_skin: HashMap<String, (Vec<[u16; 4]>, Vec<[f32; 4]>)>,
     bind_world: Vec<Mat4>,
     inverse_bind: Vec<Mat4>,
     bind_local_rotation: Vec<Quat>,
@@ -53,6 +63,27 @@ pub struct NativeRig {
     root_motion_scale: f32,
     /// Extra shoulder abduction (radians) added to every clip; see `arm_clearance`.
     arm_spread: f32,
+    stride_clearance: f32,
+    limit_kick: bool,
+    rolled_denim: bool,
+    long_coat: bool,
+    glance_joints: Option<[usize; 3]>,
+    knit_collar: Option<[usize; 3]>,
+    blazer_hips: Option<[usize; 3]>,
+    rolled_cuffs: bool,
+    cuff_bends: Option<[f32; 2]>,
+    glance_hand_turn: Option<f32>,
+    knit_front: Option<([usize; 2], f32)>,
+    coat_spine: Option<[usize; 2]>,
+    lapel_front: Option<([usize; 2], f32)>,
+    bound_gauntlets: bool,
+    coat_arms: [Option<[usize; 3]>; 2],
+    fingertips: [Option<(usize, Vec3)>; 2],
+    wide_legs: Option<[[usize; 5]; 2]>,
+    torso: Option<[usize; 2]>,
+    legs: [Option<[usize; 3]>; 2],
+    soles: [Vec<SupportPoint>; 2],
+    knees: Vec<SupportPoint>,
     motions: Arc<MotionBank>,
 }
 
@@ -163,6 +194,16 @@ impl NativeRig {
         coords: &[[f32; 3]],
         floor: f32,
         params: &Value,
+    ) -> Result<Self, String> {
+        Self::build_with_toe_pivot_fit(lib, coords, floor, params, 0.)
+    }
+
+    pub fn build_with_toe_pivot_fit(
+        lib: &NativeLibrary,
+        coords: &[[f32; 3]],
+        floor: f32,
+        params: &Value,
+        toe_pivot_fit_strength: f32,
     ) -> Result<Self, String> {
         let kind = string_param(params, "rig").unwrap_or("game");
         if kind == "none" {
@@ -320,6 +361,18 @@ impl NativeRig {
                 rotation,
             });
         }
+        let (base_joints, base_weights) = base_skin(lib, &source, &defs)?;
+        if toe_pivot_fit_strength > 0. {
+            refit_toe_pivots(
+                lib,
+                coords,
+                floor,
+                &mut bones,
+                &base_joints,
+                &base_weights,
+                toe_pivot_fit_strength.clamp(0., 1.),
+            )?;
+        }
         let mut animation_reference_bones = bones.clone();
         apply_t_pose(&mut animation_reference_bones);
         let (animation_reference_bind, _, _, _) = bind_matrices(&animation_reference_bones);
@@ -339,7 +392,36 @@ impl NativeRig {
         // same space.
         let root_motion_scale =
             (coords.iter().map(|p| p[1]).fold(floor, f32::max) - floor) * 0.1 / 1.8;
-        let (base_joints, base_weights) = base_skin(lib, &source, &defs)?;
+        // Bind the endpoint to the last articulated phalanx. The lite
+        // skeleton has a rigid hand and no individual finger joints.
+        let fingertips = [
+            ("finger3-3.R", "RightHandMiddle3", "RightHand", "wrist.R"),
+            ("finger3-3.L", "LeftHandMiddle3", "LeftHand", "wrist.L"),
+        ]
+        .map(|(finger, game, hand, wrist)| {
+            let index = [finger, game, hand, wrist]
+                .iter()
+                .find_map(|name| name_index.get(name).copied())?;
+            let tip = joint(&format!("{finger}____tail")).ok()?;
+            Some((index, rest_pose_transforms[index].transform_point3(tip)))
+        });
+        let legs = [
+            [
+                ["RightUpLeg", "upperleg01.R"],
+                ["RightLeg", "lowerleg01.R"],
+                ["RightFoot", "foot.R"],
+            ],
+            [
+                ["LeftUpLeg", "upperleg01.L"],
+                ["LeftLeg", "lowerleg01.L"],
+                ["LeftFoot", "foot.L"],
+            ],
+        ]
+        .map(|names| {
+            let [hip, knee, ankle] =
+                names.map(|pair| pair.iter().find_map(|n| name_index.get(n).copied()));
+            Some([hip?, knee?, ankle?])
+        });
         let motions = MotionBank::load(&lib.root)?;
         Ok(Self {
             kind: kind.to_owned(),
@@ -347,6 +429,7 @@ impl NativeRig {
             bones,
             base_joints,
             base_weights,
+            suit_skin: HashMap::new(),
             bind_world,
             inverse_bind,
             bind_local_rotation,
@@ -355,6 +438,27 @@ impl NativeRig {
             rest_pose_transforms,
             root_motion_scale,
             arm_spread: 0.,
+            stride_clearance: 0.,
+            limit_kick: false,
+            rolled_denim: false,
+            long_coat: false,
+            glance_joints: None,
+            knit_collar: None,
+            blazer_hips: None,
+            rolled_cuffs: false,
+            cuff_bends: None,
+            glance_hand_turn: None,
+            knit_front: None,
+            coat_spine: None,
+            lapel_front: None,
+            bound_gauntlets: false,
+            coat_arms: [None; 2],
+            fingertips,
+            wide_legs: None,
+            torso: None,
+            legs,
+            soles: Default::default(),
+            knees: Vec::new(),
             motions,
         })
     }
@@ -393,37 +497,356 @@ impl NativeRig {
         }
     }
 
+    fn transferred_weights(&self, part: &NativePart, vertex: usize) -> HashMap<u16, f32> {
+        let refs = part.refs.get(vertex).copied();
+        let factors = part
+            .ref_weights
+            .get(vertex)
+            .copied()
+            .unwrap_or([1.0, 0.0, 0.0]);
+        let mut accumulated = HashMap::<u16, f32>::new();
+        if let Some(refs) = refs {
+            for (base, factor) in refs.into_iter().zip(factors) {
+                if let (Some(js), Some(ws)) = (
+                    self.base_joints.get(base as usize),
+                    self.base_weights.get(base as usize),
+                ) {
+                    for influence in 0..4 {
+                        *accumulated.entry(js[influence]).or_default() +=
+                            ws[influence] * factor.max(0.0);
+                    }
+                }
+            }
+        }
+        accumulated
+    }
+
+    // The visible insert under a buttoned blazer has no sleeves. If its
+    // edges inherit the upper arm while the facing follows the chest, the
+    // two layers trade places when the shoulder turns. Give both fronts
+    // the same spine blend, retaining the neck, armhole and rear bindings.
+    fn bind_knit_insert(&mut self, knit: &NativePart, blazer: &NativePart) {
+        let bone = |names: [&str; 2]| self.bones.iter().position(|b| names.contains(&b.name.as_str()));
+        let (Some(hip), Some(waist), Some(chest), Some(neck), Some(arm)) = (
+            bone(["Hips", "spine05"]), bone(["Spine", "spine04"]), bone(["Spine2", "spine02"]),
+            bone(["Neck", "neck01"]), bone(["RightArm", "upperarm01.R"]),
+        ) else { return };
+        let base = self.bones[waist].head.y;
+        let height = self.bones[neck].head.y - base;
+        let width = self.bones[arm].head.x.abs();
+        if height < 0.001 || width < 0.001 { return; }
+
+        let legs = [bone(["RightUpLeg", "upperleg01.R"]), bone(["LeftUpLeg", "upperleg01.L"])];
+        if let [Some(right), Some(left)] = legs {
+            self.blazer_hips = Some([hip, right, left]);
+        }
+        for (part, insert) in [(knit, true), (blazer, false)] {
+            let (mut joints, mut weights) = self.skin_part(part);
+            for (i, &[x, y, z]) in part.positions.iter().enumerate() {
+                let t = (y - base) / height;
+                let front = ((z - 0.026) / 0.05).clamp(0., 1.);
+                let side = ((x.abs() - 0.07) / 0.045).clamp(0., 1.);
+                let mut blend = front.max(side);
+                if !insert {
+                    let skirt = ((0.42 - t) / 0.32).clamp(0., 1.);
+                    let span = width + (0.27 - width).max(0.) * skirt;
+                    blend *= ((1.19 - x.abs() / span) / 0.38).clamp(0., 1.)
+                        * ((z + 0.08) / 0.08).clamp(0., 1.);
+                }
+                if blend <= 0. { continue; }
+                // Distribute the bend over the full jacket front instead
+                // of folding it about the single narrow waist joint.
+                let high = ((t + 0.18) / 0.94).clamp(0., 1.);
+                let low = 1. - high;
+                let mut mix = HashMap::new();
+                for (joint, weight) in joints[i].into_iter().zip(weights[i]) {
+                    *mix.entry(joint).or_default() += weight * (1. - blend);
+                }
+                let mut pelvis = blend * low;
+                if let [Some(right), Some(left)] = legs {
+                    // Blend through the centre seam as the legs alternate.
+                    let step = 0.72 * ((self.bones[hip].head.y + 0.14 - y) / 0.22).clamp(0., 1.);
+                    let side = (0.5 + x / 0.11).clamp(0., 1.);
+                    *mix.entry(right as u16).or_default() += pelvis * step * (1. - side);
+                    *mix.entry(left as u16).or_default() += pelvis * step * side;
+                    pelvis *= 1. - step;
+                }
+                *mix.entry(hip as u16).or_default() += pelvis;
+                *mix.entry(chest as u16).or_default() += blend * high;
+                (joints[i], weights[i]) = top_four_stable(mix);
+            }
+            self.suit_skin.insert(part.name.clone(), (joints, weights));
+        }
+    }
+
+    // The long coat's facing crosses an arm-weighted section of the chest.
+    // Let the lapels turn with the tucked shirt. Fade back to the original
+    // sleeve binding at the shoulder, keeping the back and cuffs untouched.
+    fn bind_long_coat(&mut self, parts: &[NativePart]) {
+        let Some(coat) = parts.iter().find(|p| p.name.strip_suffix("_0")
+            .is_some_and(crate::native_wardrobe::outerwear::has_tails))
+        else { return };
+        let Some(shirt) = parts.iter().find(|p| p.name.strip_suffix("_0")
+            .is_some_and(|id| !crate::native_wardrobe::short_shirt(id)))
+        else { return };
+        self.bound_gauntlets = parts.iter().any(|p| p.name == "glove_farm_0")
+            && parts.iter().any(|p| p.name == "tailoring:guild_coat" && p.material["coatCut"].is_string());
+        // Folded arms must clear the deeper of the lapel and the exposed shirt.
+        if self.knit_front.is_none() {
+            self.lapel_front = self.front_depth(shirt, Some(coat));
+        }
+        let joint = |names: [&str; 2]| self.bones.iter().position(|b| names.contains(&b.name.as_str()));
+        self.coat_spine = joint(["Spine1", "spine03"])
+            .zip(joint(["Spine2", "spine02"]))
+            .map(|(mid, chest)| [mid, chest]);
+        let [Some([right, ..]), Some([left, ..])] = self.arm_joints() else { return };
+        let span = (self.bones[left].head.x - self.bones[right].head.x).abs() * 0.5;
+        if span < 0.001 { return; }
+        let (joints, mut weights) = self.skin_part(coat);
+        for ((ids, mix), &[x, _, z]) in joints.iter().zip(&mut weights).zip(&coat.positions) {
+            let front = ((z + 0.015) / 0.045).clamp(0., 1.);
+            let centre = ((0.90 - x.abs() / span) / 0.36).clamp(0., 1.);
+            if front * centre == 0. { continue; }
+            for (&id, w) in ids.iter().zip(mix.iter_mut()) {
+                if id as usize == left || id as usize == right {
+                    *w *= 1. - 0.45 * front * centre;
+                }
+            }
+            let sum: f32 = mix.iter().sum();
+            if sum > 0. {
+                for w in mix { *w /= sum; }
+            }
+        }
+        // bind_suit_panels transfers these same weights to the embroidery.
+        self.suit_skin.insert(coat.name.clone(), (joints, weights));
+    }
+
+    pub(crate) fn bind_suit_panels(&mut self, parts: &[NativePart]) {
+        self.bind_long_coat(parts);
+        let wearing = |id: &str| parts.iter().any(|part| part.name == id);
+        let camp = wearing("open_cardigan_0") || wearing("engineer_coat_0");
+        let crew = wearing("linen_overshirt_0") && wearing("crew_tee_0");
+        let denim = wearing("festival_denim_0");
+        if denim || crew || (wearing("engineer_coat_0") && wearing("camp_shirt_1")) {
+            self.fit_high_collar();
+        }
+        self.glance_hand_turn = if wearing("open_cardigan_0") || crew {
+            Some(0.70)
+        } else if denim || (camp && wearing("camp_shirt_1")) {
+            // A full-length cuff leaves less room to turn the wrist.
+            Some(0.40)
+        } else {
+            None
+        };
+        for shirt in parts.iter().filter(|part| {
+            (camp && matches!(part.name.as_str(), "camp_shirt_0" | "camp_shirt_1"))
+                || (crew && part.name == "crew_tee_0")
+                || (denim && part.name == "tank_top_0")
+        }) {
+            // The tucked shirt stops before the armhole. Keep the shoulder
+            // motion, but soften the upper arm's pull on the exposed chest.
+            // Use the same falloff on the collar and cache before mapping trim.
+            let (joints, mut weights) = self.skin_part(shirt);
+            for (ids, mix) in joints.iter().zip(&mut weights) {
+                for (&id, w) in ids.iter().zip(mix.iter_mut()) {
+                    // The gesturing arm needs a little more follow-through
+                    // on the wave and the hand-to-temple pose.
+                    *w *= match self.bones[id as usize].name.as_str() {
+                        "RightArm" | "upperarm01.R" => 0.55,
+                        "LeftArm" | "upperarm01.L" => 0.515,
+                        _ => 1.,
+                    };
+                }
+                let sum: f32 = mix.iter().sum();
+                if sum > 0. {
+                    for w in mix { *w /= sum; }
+                }
+            }
+            self.suit_skin.insert(shirt.name.clone(), (joints, weights));
+        }
+        for panel in parts {
+            let Some(id) = panel.name.strip_prefix("tailoring:") else { continue };
+            let shared = self.suit_skin.contains_key(&format!("{id}_0"));
+            if !shared && crate::native_wardrobe::outerwear::block(id) != "suit_jacket" {
+                continue;
+            }
+            let Some(shell) = parts.iter().find(|p| p.name.strip_suffix("_0") == Some(id)) else {
+                continue;
+            };
+            if !shared && shell.material["fitSkinWeightSmoothingIterations"] != 1 {
+                continue;
+            }
+            // A cropped panel lacks some of the shell's neighbours at its
+            // edges. Smoothing the two independently pulls trim off the
+            // sleeve in a bend. Recover the source using its unchanged
+            // barycentric binding, resolving duplicates by fitted position.
+            let key = |p: &NativePart, i: usize| (p.refs[i], p.ref_weights[i].map(f32::to_bits));
+            let mut sources = HashMap::<_, Vec<usize>>::new();
+            for i in 0..shell.refs.len() {
+                sources.entry(key(shell, i)).or_default().push(i);
+            }
+            let skin = self.skin_part(shell);
+            // Guild vest sleeves replace the original faces. After compaction
+            // only the armhole still has a counterpart in the coat. Keep the
+            // sleeve's own weights elsewhere, matching the seam to the coat.
+            let inset = panel.material["coatCut"].is_string().then(|| self.skin_part(panel));
+            let mapped: Option<Vec<_>> = (0..panel.refs.len()).map(|i| {
+                let p = Vec3::from(panel.positions[i]);
+                let Some(indices) = sources.get(&key(panel, i)) else {
+                    return inset.as_ref().map(|(joints, weights)| (joints[i], weights[i]));
+                };
+                indices.iter().copied().min_by_key(|&j| {
+                    p.distance_squared(Vec3::from(shell.positions[j])).to_bits()
+                }).map(|j| (skin.0[j], skin.1[j]))
+            }).collect();
+            if let Some(mapped) = mapped {
+                self.suit_skin.insert(panel.name.clone(), mapped.into_iter().unzip());
+                self.suit_skin.insert(shell.name.clone(), skin);
+            }
+        }
+    }
+
     /// Transfers base-mesh weights to a fitted part through its three
     /// barycentric base references. Parts with no references receive the root.
     pub fn skin_part(&self, part: &NativePart) -> (Vec<[u16; 4]>, Vec<[f32; 4]>) {
+        if let Some(skin) = self.suit_skin.get(&part.name)
+            && skin.0.len() == part.positions.len()
+        {
+            return skin.clone();
+        }
         if let Some(joint) = part.rigid_joint.as_deref() {
             let joint = self.rigid_joint_index(joint).unwrap_or(0) as u16;
-            return (
-                vec![[joint, 0, 0, 0]; part.positions.len()],
-                vec![[1.0, 0.0, 0.0, 0.0]; part.positions.len()],
-            );
+            let mut joints = vec![[joint, 0, 0, 0]; part.positions.len()];
+            let mut weights = vec![[1.0, 0.0, 0.0, 0.0]; part.positions.len()];
+            // The rear ring of a utility pouch follows the skinned belt.
+            // Keep the rest on the pelvis, including the hardware and tools.
+            if part.name.strip_suffix("_0").is_some_and(crate::native_wardrobe::pouches::supported) {
+                for range in part.material["strapVertices"].as_array().into_iter().flatten() {
+                    let (Some(start), Some(length)) = (range[0].as_u64(), range[1].as_u64()) else {
+                        continue;
+                    };
+                    let (start, length) = (start as usize, length as usize);
+                    if start >= joints.len() { continue; }
+                    let (ids, mix) = top_four(self.transferred_weights(part, start));
+                    let end = start.saturating_add(length).min(joints.len());
+                    joints[start..end].fill(ids);
+                    weights[start..end].fill(mix);
+                }
+            }
+            return (joints, weights);
         }
+        // A split front can follow each thigh independently. Share the
+        // same falloff between cloth and its raised stitching so a high
+        // knee lifts the hem without pulling the waistband or the back.
+        let panel = part.name.strip_prefix("tailoring:");
+        let outer = panel.or_else(|| part.name.strip_suffix("_0"));
+        let workcoat = outer.is_some_and(crate::native_wardrobe::outerwear::workcoat);
+        let hem = outer
+            .is_some_and(|id| crate::native_wardrobe::outerwear::open(id)
+                && !crate::native_wardrobe::outerwear::cropped(id));
+        let legs = if hem {
+            [
+                ["RightUpLeg", "upperleg01.R"],
+                ["LeftUpLeg", "upperleg01.L"],
+            ]
+            .map(|names| {
+                self.bones
+                    .iter()
+                    .position(|bone| names.contains(&bone.name.as_str()))
+            })
+        } else {
+            [None; 2]
+        };
+        // A wide turned cuff reaches over the instep. Follow the shoe at
+        // the front rim and fade back to the authored shin weights above
+        // the ankle. Use the same field for any stitched panel at the hem.
+        let insteps = if matches!(
+            part.name.as_str(),
+            "palazzo_pants_0" | "tailoring:palazzo_pants" | "dance_slacks_0" | "tailoring:dance_slacks"
+            | "country_slacks_0" | "tailoring:country_slacks"
+            | "pleat_pants_0" | "tailoring:pleat_pants"
+        ) {
+            [
+                (["RightFoot", "foot.R"], ["RightLeg", "lowerleg01.R"]),
+                (["LeftFoot", "foot.L"], ["LeftLeg", "lowerleg01.L"]),
+            ]
+            .map(|(names, knees)| {
+                let foot = self
+                    .bones
+                    .iter()
+                    .position(|b| names.contains(&b.name.as_str()))?;
+                let ankle = self.bones[foot].head;
+                let knee = self
+                    .bones
+                    .iter()
+                    .find(|b| knees.contains(&b.name.as_str()))?
+                    .head;
+                Some((foot as u16, ankle, ankle.distance(knee).max(0.001)))
+            })
+        } else {
+            [None; 2]
+        };
+        // A folded hood rests on the shoulders. Near the nape, the shell's
+        // body references can include the lower face. Transfer that entire
+        // subtree to the neck before truncating to four influences.
+        let hood = crate::native_wardrobe::hoods::is_hood(&part.name);
+        let collar = hood.then(|| {
+            let head = self.bones.iter().position(|b| matches!(b.name.as_str(), "Head" | "head"))?;
+            let neck = self.bones[head].parent?;
+            let facial = (0..self.bones.len()).filter(|&bone| {
+                std::iter::successors(Some(bone), |&i| self.bones[i].parent)
+                    .take(self.bones.len()).any(|i| i == head)
+            }).map(|i| i as u16).collect::<Vec<_>>();
+            Some((neck as u16, facial))
+        }).flatten();
         let mut joints = vec![[0; 4]; part.positions.len()];
         let mut weights = vec![[0.0; 4]; part.positions.len()];
         for vertex in 0..part.positions.len() {
-            let refs = part.refs.get(vertex).copied();
-            let factors = part
-                .ref_weights
-                .get(vertex)
-                .copied()
-                .unwrap_or([1.0, 0.0, 0.0]);
-            let mut accumulated = HashMap::<u16, f32>::new();
-            if let Some(refs) = refs {
-                for (base, factor) in refs.into_iter().zip(factors) {
-                    if let (Some(js), Some(ws)) = (
-                        self.base_joints.get(base as usize),
-                        self.base_weights.get(base as usize),
-                    ) {
-                        for influence in 0..4 {
-                            *accumulated.entry(js[influence]).or_default() +=
-                                ws[influence] * factor.max(0.0);
+            let mut accumulated = self.transferred_weights(part, vertex);
+            if let Some((neck, facial)) = &collar {
+                let moved: f32 = facial.iter().filter_map(|i| accumulated.remove(i)).sum();
+                if moved > 0. {
+                    *accumulated.entry(*neck).or_default() += moved;
+                }
+            }
+            if hem {
+                let [x, y, z] = part.positions[vertex];
+                if let Some(leg) = legs[usize::from(x > 0.)] {
+                    let z = if panel.is_some() { z - 0.0019 } else { z };
+                    let lower = ((self.bones[leg].head.y + 0.115 - y) / 0.17).clamp(0., 1.);
+                    let lift = if workcoat {
+                        // The longer side panels sweep across the thigh at
+                        // heel strike. Follow it around to the hip seam,
+                        // fading the influence towards the centre back.
+                        let drop = ((self.bones[leg].head.y + 0.13 - y) / 0.15).clamp(0., 1.);
+                        let side = ((x.abs() - 0.035) / 0.09).clamp(0., 1.);
+                        let wrap = ((z + 0.105) * 7.).clamp(0., 1.).max(side);
+                        0.86 * drop * wrap
+                    } else {
+                        0.58 * lower * ((z - 0.015) * 9.).clamp(0., 1.)
+                    };
+                    if lift > 0. {
+                        for weight in accumulated.values_mut() {
+                            *weight *= 1. - lift;
                         }
+                        *accumulated.entry(leg as u16).or_default() += lift;
                     }
+                }
+            }
+            let p = Vec3::from(part.positions[vertex]);
+            if let Some((foot, ankle, shin)) = insteps[usize::from(p.x > 0.)] {
+                let offset = (p - ankle) / shin;
+                let lower = ((0.53 - offset.y) / 0.35).clamp(0., 1.);
+                let front = ((offset.z + 0.065) / 0.29).clamp(0., 1.);
+                // Long hems need more of the ankle rotation than cropped
+                // ones. Taper the extra influence out before the calf.
+                let low_hem = ((0.16 - offset.y) / 0.13).clamp(0., 1.);
+                let lift = (0.54 + 0.37 * low_hem) * lower * front;
+                if lift > 0. {
+                    for weight in accumulated.values_mut() {
+                        *weight *= 1. - lift;
+                    }
+                    *accumulated.entry(foot).or_default() += lift;
                 }
             }
             (joints[vertex], weights[vertex]) = top_four(accumulated);
@@ -516,15 +939,1210 @@ impl NativeRig {
     /// clips deliberately return the bind pose, so a bad animation selection
     /// never invalidates generated character geometry.
     pub fn pose(&self, clip: &str, time: f32) -> Vec<Mat4> {
-        self.sample_pose(clip, time, true)
+        self.sample_pose(clip, time, true).0
     }
 
     /// Sample a single cycle including its final root-motion key for export.
     pub fn pose_clamped(&self, clip: &str, time: f32) -> Vec<Mat4> {
+        self.pose_for_export(clip, time).0
+    }
+
+    /// Include root displacement from stance fitting separately from travel.
+    pub(crate) fn pose_for_export(&self, clip: &str, time: f32) -> (Vec<Mat4>, Vec3) {
         self.sample_pose(clip, time, false)
     }
 
-    fn sample_pose(&self, clip: &str, time: f32, wrap: bool) -> Vec<Mat4> {
+    pub(crate) fn set_stride_clearance(&mut self, extra: f32, limit_kick: bool) {
+        self.limit_kick = limit_kick;
+        self.stride_clearance = extra;
+        self.arm_spread += extra;
+    }
+
+    // A close swing grazes the leading thigh. Restrict the extra clearance
+    // to locomotion so the raised hand stays clear of the head in a wave.
+    pub(crate) fn fit_gloved_stride(&mut self) {
+        self.stride_clearance = self.stride_clearance.max(0.105);
+    }
+
+    pub(crate) fn fit_high_collar(&mut self) {
+        self.glance_joints = self.collar_joints();
+    }
+
+    fn collar_joints(&self) -> Option<[usize; 3]> {
+        // Split-neck rigs need a different transfer.
+        let head = self.bones.iter().position(|bone| bone.name == "Head")?;
+        let neck = self.bones[head].parent?;
+        if self.bones[neck].name != "Neck" { return None; }
+        Some([self.bones[neck].parent?, neck, head])
+    }
+
+    // Ease the tilt more than the yaw to clear a high collar.
+    fn clear_collar(&self, pose: &mut [Mat4], [chest, neck, head]: [usize; 3], kick: bool) {
+        let rotation = |m: Mat4| m.to_scale_rotation_translation().1.normalize();
+        let angle = rotation(pose[neck]).angle_between(rotation(pose[head])).abs();
+        // During a kick, retain the original head motion on entry and
+        // recovery. The chin only approaches the collar at deep flexion.
+        let t = if kick {
+            if angle <= 0.55 { return; }
+            ((angle - 0.55) / 0.40).min(1.)
+        } else {
+            ((angle - 0.14) / 0.34).clamp(0., 1.)
+        };
+        let ease = t * t * (3. - 2. * t);
+        let length = self.bones[head].head.distance(self.bones[neck].head);
+        let lift = pose[chest].transform_vector3(Vec3::Y) * (0.14 * length * ease);
+        self.move_branch(pose, neck, Mat4::from_translation(lift));
+        for (parent, joint) in [(chest, neck), (neck, head)] {
+            let base = rotation(pose[parent]);
+            let current = rotation(pose[joint]);
+            let local = (base.inverse() * current).to_scaled_axis();
+            // Keep the lateral tilt and small turns: the raised hand must
+            // still meet the side of the head. Ease only the largest yaw.
+            let yaw = local.y.abs();
+            let limit = 0.37;
+            let eased = yaw.min(limit) + 0.105 * ((yaw - limit).max(0.) / 0.105).tanh();
+            let turn = Vec3::new(local.x * 0.42, eased.copysign(local.y), local.z);
+            let turn = if kick { local.lerp(turn, ease) } else { turn };
+            let target = base * Quat::from_scaled_axis(turn);
+            let delta = target * current.inverse();
+            let pivot = pose[joint].transform_point3(self.bones[joint].head);
+            let turn = Mat4::from_rotation_translation(delta, pivot - delta * pivot);
+            self.move_branch(pose, joint, turn);
+        }
+    }
+
+    pub(crate) fn fit_pushed_cuffs(&mut self, weight: f32) {
+        // A fuller upper arm meets the exposed forearm sooner in a wave.
+        let fullness = ((weight - 0.68) / 0.11).clamp(0., 1.);
+        self.cuff_bends = Some([1.04 - 0.22 * fullness, 1.21 - 0.16 * fullness]);
+    }
+
+    pub(crate) fn fit_sleeves(&mut self, long: bool, rolled_cuffs: bool) {
+        self.rolled_cuffs = rolled_cuffs;
+        self.long_coat = long;
+        self.coat_arms = self.arm_joints();
+    }
+
+    fn front_depth(&self, cloth: &NativePart, jacket: Option<&NativePart>) -> Option<([usize; 2], f32)> {
+        let joint = |names: [&str; 2]| {
+            self.bones.iter().position(|b| names.contains(&b.name.as_str()))
+        };
+        let (Some(root), Some(neck)) = (joint(["Spine", "spine04"]), joint(["Neck", "neck01"])) else {
+            return None;
+        };
+        let origin = self.bones[root].head;
+        let axis = self.bones[neck].head - origin;
+        let height = axis.length();
+        if height < 0.001 { return None; }
+        let front = Vec3::X.cross(axis).normalize_or_zero();
+        // Open coats expose the jumper through the centre. Include both
+        // surfaces but exclude coat tails below the waist and raised collars.
+        let depth = cloth.positions.iter()
+            .chain(jacket.into_iter().flat_map(|part| &part.positions))
+            .map(|p| Vec3::from(*p) - origin)
+            .filter(|p| p.x.abs() < 0.35 * height && (jacket.is_none() || (-0.15..0.95).contains(&(p.y / height))))
+            .map(|p| p.dot(front)).fold(0_f32, f32::max);
+        Some(([root, neck], depth / height))
+    }
+
+    // Measure the sweater once in the neutral pose. Reuse its front depth
+    // for folded-arm gestures instead of testing the garment mesh each frame.
+    pub(crate) fn fit_pullover(&mut self, cloth: &NativePart, jacket: Option<&NativePart>) {
+        if matches!(cloth.name.as_str(), "scholar_knit_0" | "links_knit_0" | "cricket_knit_0") {
+            self.knit_collar = self.collar_joints();
+        }
+        self.knit_front = self.front_depth(cloth, jacket);
+        if let Some(shell) = jacket
+            && shell.name.strip_suffix("_0").is_some_and(|id|
+                crate::native_wardrobe::outerwear::block(id) == "suit_jacket")
+        {
+            self.bind_knit_insert(cloth, shell);
+        }
+    }
+
+    pub(crate) fn fit_wide_legs(&mut self, rolled_denim: bool) {
+        self.rolled_denim = rolled_denim;
+        let [right, left] = self.arm_joints();
+        let joint = |names: [&str; 2]| {
+            self.bones
+                .iter()
+                .position(|b| names.contains(&b.name.as_str()))
+        };
+        let side = |arm: Option<[usize; 3]>, hip, knee| {
+            let [a, e, w] = arm?;
+            Some([a, e, w, joint(hip)?, joint(knee)?])
+        };
+        let right = side(
+            right,
+            ["RightUpLeg", "upperleg01.R"],
+            ["RightLeg", "lowerleg01.R"],
+        );
+        let left = side(
+            left,
+            ["LeftUpLeg", "upperleg01.L"],
+            ["LeftLeg", "lowerleg01.L"],
+        );
+        self.wide_legs = right.zip(left).map(|(r, l)| [r, l]);
+        self.torso = joint(["Spine", "spine04"])
+            .zip(joint(["Neck", "neck01"]))
+            .map(|(root, neck)| [root, neck]);
+    }
+
+    fn arm_joints(&self) -> [Option<[usize; 3]>; 2] {
+        // Resolve both arms once. Some rigs split the forearm into
+        // twist bones, so use anatomical endpoints rather than parents.
+        let joint = |names: [&str; 2]| {
+            self.bones
+                .iter()
+                .position(|b| names.contains(&b.name.as_str()))
+        };
+        let arm = |a, e, w| Some([joint(a)?, joint(e)?, joint(w)?]);
+        [
+            arm(
+                ["RightArm", "upperarm01.R"],
+                ["RightForeArm", "lowerarm01.R"],
+                ["RightHand", "wrist.R"],
+            ),
+            arm(
+                ["LeftArm", "upperarm01.L"],
+                ["LeftForeArm", "lowerarm01.L"],
+                ["LeftHand", "wrist.L"],
+            ),
+        ]
+    }
+
+    fn sample_pose(&self, clip: &str, time: f32, wrap: bool) -> (Vec<Mat4>, Vec3) {
+        let mut stance_shift = Vec3::ZERO;
+        let mut pose = self.sample_unconstrained(clip, time, wrap);
+        // The tired idle curls the chest far enough for the coat waist
+        // to fold back over the exposed shirt. Ease only the deepest bend
+        // in the middle of the back. Keep the hips and feet planted.
+        if clip == "ual1:Idle_Tired_Loop"
+            && let Some(([waist, _], _)) = self.lapel_front
+            && let Some([mid, chest]) = self.coat_spine
+        {
+            let rotation = |i: usize| pose[i].to_scale_rotation_translation().1.normalize();
+            let base = rotation(waist);
+            let flex = (base.inverse() * rotation(chest)).to_scaled_axis().x;
+            if flex > 0.70 {
+                let excess = flex - 0.70;
+                let arch = (excess - 0.08 * (excess / 0.08).tanh()).min(0.53);
+                let pivot = pose[mid].transform_point3(self.bones[mid].head);
+                let turn = Quat::from_axis_angle(base * Vec3::X, -arch);
+                self.move_branch(&mut pose, mid, Mat4::from_rotation_translation(turn, pivot - turn * pivot));
+            }
+        }
+        if clip == "jump" && let Some([hip, right, left]) = self.blazer_hips {
+            // A deep squat closes the gap between the waist and thighs.
+            // Roll the pelvis back over the planted legs. Keep the two leg
+            // branches in world space, including the foot contact points.
+            let rotation = |i: usize| pose[i].to_scale_rotation_translation().1.normalize();
+            let base = rotation(hip);
+            let bend = [right, left].map(|i| -(base.inverse() * rotation(i)).to_scaled_axis().x);
+            let excess = (bend[0].min(bend[1]) - 0.78).max(0.);
+            if excess > 0. {
+                let amount = excess - 0.10 * (excess / 0.10).tanh();
+                let turn = Quat::from_axis_angle(base * Vec3::X, -amount);
+                let pivot = pose[hip].transform_point3(self.bones[hip].head);
+                let change = Mat4::from_rotation_translation(turn, pivot - turn * pivot);
+                self.move_branch(&mut pose, hip, change);
+                let undo = change.inverse();
+                for leg in [right, left] {
+                    self.move_branch(&mut pose, leg, undo);
+                }
+            }
+        }
+        let collar = match clip {
+            "ual1:Idle_LookAround_Loop" => self.glance_joints,
+            "ual1:Kick" => self.knit_collar,
+            _ => None,
+        };
+        if let Some(joints) = collar {
+            self.clear_collar(&mut pose, joints, clip == "ual1:Kick");
+        }
+        if clip == "ual1:Idle_LookAround_Loop"
+            && let Some(turn_fraction) = self.glance_hand_turn
+            && let Some(joints @ [_, _, hand]) = self.coat_arms[0]
+        {
+            // The deep fold of the forearm cuts through the turned cuff.
+            // Keep the palm turning back towards the temple as the elbow opens.
+            let original = pose[hand].to_scale_rotation_translation().1;
+            self.ease_bend(&mut pose, joints, 0.92);
+            let current = pose[hand].to_scale_rotation_translation().1;
+            let turn = Quat::IDENTITY.slerp((original * current.inverse()).normalize(), turn_fraction);
+            let pivot = pose[hand].transform_point3(self.bones[hand].head);
+            self.move_branch(&mut pose, hand, Mat4::from_rotation_translation(turn, pivot - turn * pivot));
+        }
+        let bend = match clip {
+            // A forearm cuff leaves skin close to the elbow crease.
+            // Start easing the wave before it meets the upper sleeve.
+            "wave" if self.rolled_cuffs => Some(self.cuff_bends.map_or(1.30, |[wave, _]| wave)),
+            "wave" => Some(1.52),
+            "run" if self.rolled_cuffs => Some(self.cuff_bends.map_or(1.21, |[_, run]| run)),
+            _ => None,
+        };
+        if let Some(bend) = bend {
+            // The T conversion flattens the upper sleeve against the elbow.
+            // Begin easing earlier to keep the forearm out of the folded rim.
+            let bend = if self.rolled_cuffs && self.rest_pose.eq_ignore_ascii_case("T") {
+                bend - 0.19
+            } else {
+                bend
+            };
+            for joints in self
+                .coat_arms
+                .iter()
+                .take(if clip == "wave" { 1 } else { 2 })
+                .flatten()
+            {
+                self.ease_bend(&mut pose, *joints, bend);
+            }
+        }
+        if self.rolled_cuffs && matches!(clip, "walk" | "walk_slouch" | "run") {
+            self.clear_rolled_sleeves(&mut pose, clip);
+        }
+        if (self.stride_clearance > 0. || self.long_coat)
+            && matches!(clip, "walk" | "run" | "walk_slouch")
+        {
+            self.clothed_stride(&mut pose, clip == "run");
+        }
+        // A folded shaft or exposed calf can reach the back of the thigh
+        // at full flexion. Ease the knee before solving the planted foot.
+        if self.rolled_denim && matches!(clip, "sit_idle" | "ual1:Sitting_Talking_Loop"
+            | "pick_up" | "jump" | "ual1:Idle_Tired_Loop" | "ual1:Kick"
+            | "ual2:OverhandThrow" | "ual2:Farm_PlantSeed") {
+            stance_shift = self.clear_denim(&mut pose, clip);
+        }
+        if Self::uses_stance(clip) {
+            self.fit_stance(&mut pose);
+        }
+        if let (Some(sides), Some(torso)) = (self.wide_legs, self.torso)
+            && matches!(
+                clip,
+                "pick_up"
+                    | "ual1:Idle_Tired_Loop"
+                    | "ual1:Kick"
+                    | "ual2:OverhandThrow"
+                    | "ual2:Farm_PlantSeed"
+            )
+        {
+            self.clear_folded_thighs(&mut pose, sides, torso, clip);
+        }
+        // Keep prop grips and rapid kicks out of the shoulder adjustment.
+        if let Some(sides) = self.wide_legs
+            && matches!(
+                clip,
+                "sit_idle"
+                    | "ual1:Sitting_Talking_Loop"
+                    | "pick_up"
+                    | "jump"
+                    | "laugh"
+                    | "cry"
+                    | "ual1:Drink"
+                    | "ual1:Idle_Paper"
+                    | "ual1:Idle_Tired_Loop"
+                    | "ual1:Idle_LookAround_Loop"
+                    | "ual2:Idle_FoldArms_Loop"
+                    | "ual1:Walk_Formal_Loop"
+                    | "ual1:PickUp_Table"
+                    | "ual2:Farm_PlantSeed"
+                    | "ual2:OverhandThrow"
+            )
+        {
+            // A raised knee gathers the cloth. In the straight-arm
+            // conversion the curled thumb sits closer to that fold.
+            let clearance = match clip {
+                // With a fitted coat the laughing pose crosses the waistband.
+                "laugh" if self.coat_arms.iter().any(Option::is_some) => 0.98,
+                "sit_idle" | "ual1:Sitting_Talking_Loop" if self.rest_pose.eq_ignore_ascii_case("T") => 0.87,
+                "sit_idle" | "ual1:Sitting_Talking_Loop" | "ual2:Farm_PlantSeed" => 0.84,
+                _ => 0.80,
+            };
+            if clip == "ual2:Idle_FoldArms_Loop" {
+                // A folded hand crosses the opposite hip. Raise the whole
+                // arm from its shoulder, keeping the authored elbow bend.
+                for [arm, _, wrist, hip, knee] in sides {
+                    let point = |i: usize| pose[i].transform_point3(self.bones[i].head);
+                    let pivot = point(arm);
+                    let reach = point(wrist) - pivot;
+                    let height = point(hip).y + 0.95 * point(hip).distance(point(knee));
+                    let lift = (height - point(wrist).y).max(0.);
+                    if lift > 0. && let Some(axis) = reach.cross(Vec3::Y).try_normalize() {
+                        let turn = Quat::from_axis_angle(axis, (lift / reach.length()).min(0.64));
+                        self.move_branch(&mut pose, arm, Mat4::from_rotation_translation(turn, pivot - turn * pivot));
+                    }
+                }
+            } else {
+                self.clear_wide_legs(&mut pose, sides, clearance);
+            }
+        }
+        // Reserve extra room for the shirt and lapels when the arms
+        // cross the chest. Keep the original reach on throws and pickups.
+        if let Some((torso, depth)) = self.lapel_front
+            && matches!(clip, "cry" | "ual1:Idle_Paper" | "ual2:Idle_FoldArms_Loop")
+        {
+            self.clear_pullover(&mut pose, torso, depth, clip == "ual2:Idle_FoldArms_Loop");
+            if clip == "ual2:Idle_FoldArms_Loop" {
+                // Stack the broad sleeves with the left above the right.
+                // Open each elbow towards the viewer so the fingers wrap
+                // around the far cuff instead of passing through it.
+                let turns = [Vec3::new(0., -0.39, -0.35), Vec3::new(0., 0.25, -0.48)];
+                for (arm, bias) in self.coat_arms.iter().zip(turns) {
+                    let Some([_, elbow, _]) = *arm else { continue };
+                    let pivot = pose[elbow].transform_point3(self.bones[elbow].head);
+                    let turn = Quat::from_scaled_axis(bias);
+                    self.move_branch(&mut pose, elbow, Mat4::from_rotation_translation(turn, pivot - turn * pivot));
+                }
+            }
+            if self.bound_gauntlets {
+                self.clear_gauntlets(&mut pose, clip);
+            }
+        }
+        if let Some((torso, depth)) = self.knit_front
+            && matches!(clip, "cry" | "laugh" | "jump" | "ual1:Idle_Paper"
+                | "ual1:Idle_Tired_Loop" | "ual1:Kick" | "ual2:OverhandThrow"
+                | "ual2:Idle_FoldArms_Loop" | "push"
+                | "pick_up" | "ual2:Farm_PlantSeed")
+        {
+            let tucked = clip == "ual2:Idle_FoldArms_Loop" && self.rolled_cuffs;
+            self.clear_pullover(&mut pose, torso, depth, tucked);
+            // A turned-up cuff exposes the shin under the hanging sleeve
+            // as the torso slumps. Leave a small gap on either side.
+            if clip == "ual1:Idle_Tired_Loop" && self.limit_kick && !self.rolled_cuffs && self.wide_legs.is_none() {
+                for (side, joints) in self.coat_arms.iter().enumerate() {
+                    let Some([arm, _, _]) = *joints else { continue };
+                    let pivot = pose[arm].transform_point3(self.bones[arm].head);
+                    let turn = Quat::from_rotation_z(if side == 0 { -0.085 } else { 0.085 });
+                    self.move_branch(&mut pose, arm, Mat4::from_rotation_translation(turn, pivot - turn * pivot));
+                }
+            }
+            // With the wrists crossed low, turn the left palm outward
+            // so the fingertips pass around the opposite sleeve. Wide
+            // trousers already lift both wrists above this crossing.
+            if clip == "ual2:Idle_FoldArms_Loop" && !tucked && self.wide_legs.is_none()
+                && let Some([_, _, wrist]) = self.coat_arms[1]
+            {
+                let pivot = pose[wrist].transform_point3(self.bones[wrist].head);
+                let turn = Quat::from_rotation_y(0.18);
+                self.move_branch(&mut pose, wrist, Mat4::from_rotation_translation(turn, pivot - turn * pivot));
+            }
+            if clip == "cry" && let Some([hips, _, _]) = self.blazer_hips {
+                self.clear_dropped_cuffs(&mut pose, hips);
+            }
+        }
+        // Keep the curled fingertips above the raised collar while the
+        // hand sweeps back from the temple.
+        if clip == "ual1:Idle_LookAround_Loop" && self.knit_collar.is_some() && !self.rolled_cuffs
+        {
+            for &joints in self.coat_arms.iter().flatten() {
+                self.ease_bend(&mut pose, joints, 2.01);
+            }
+        }
+        // On a full sleeve a bent-back palm can enter the cuff. The hand
+        // tip supplies the final point even on rigs without finger joints.
+        if self.knit_front.is_some() && !self.rolled_cuffs && clip == "push" {
+            for &[_, elbow, hand] in self.coat_arms.iter().flatten() {
+                let limit = if self.blazer_hips.is_some() { 0.69 } else { 0.84 };
+                self.ease_bend(&mut pose, [elbow, hand, hand], limit);
+            }
+        }
+        // Folding a forearm can bring it through the opposite edge of a
+        // rolled cuff even with ample torso clearance. Apply this after
+        // the torso adjustment, which itself can deepen the bend.
+        if self.knit_front.is_some() && self.rolled_cuffs
+            && matches!(clip, "cry" | "laugh" | "jump" | "pick_up" | "cheer"
+                | "ual1:Idle_Paper" | "ual1:Idle_Tired_Loop" | "ual1:Kick"
+                | "ual1:Drink" | "ual1:Idle_LookAround_Loop" | "ual2:OverhandThrow"
+                | "ual2:Farm_PlantSeed" | "push")
+        {
+            for &joints in self.coat_arms.iter().flatten() {
+                self.ease_bend(&mut pose, joints, 1.43);
+            }
+        }
+        if matches!(
+            clip,
+            "pick_up"
+                | "cry"
+                | "jump"
+                | "ual1:Kick"
+                | "ual1:Idle_Tired_Loop"
+                | "ual2:OverhandThrow"
+                | "ual2:Farm_PlantSeed"
+        ) {
+            self.clear_floor(&mut pose);
+        }
+        (pose, stance_shift)
+    }
+
+    pub(crate) fn needs_bare_feet(&self) -> bool {
+        self.soles.iter().all(Vec::is_empty)
+    }
+
+    // Cache a sparse sole profile once from visible, fitted vertices. Each
+    // cell keeps its lowest point, with a separate profile for each foot.
+    // For a kneeling pose also sample the front of the trouser knees.
+    pub(crate) fn add_supports(&mut self, part: &NativePart, knees: bool) {
+        let mut profile = BTreeMap::new();
+        for &index in &part.indices {
+            let [x, y, z] = part.positions[index as usize];
+            let mut keep = |face, along: f32, depth| {
+                let cell = (
+                    face,
+                    (x / 0.030).floor() as i32,
+                    (along / 0.015).floor() as i32,
+                );
+                let entry = profile.entry(cell).or_insert((depth, index));
+                if depth < entry.0 {
+                    *entry = (depth, index);
+                }
+            };
+            if knees {
+                if y <= 0.87 {
+                    keep(0, y, -z);
+                }
+            } else if y <= 0.18 {
+                // A fully flexed shoe can rest on the toe rather than
+                // its sole. Include forward and rear edges as well.
+                keep(0, z, y);
+                keep(1, y, -z);
+                keep(2, y, z);
+            }
+        }
+        if profile.is_empty() {
+            return;
+        }
+        // Bare feet only need the indexed sole samples. Avoid skinning
+        // the entire body a second time to obtain these few weights.
+        let skin = (part.name != "Body").then(|| self.skin_part(part));
+        let indices: BTreeSet<_> = profile.into_values().map(|(_, index)| index).collect();
+        for index in indices {
+            let i = index as usize;
+            let (joints, weights) = match &skin {
+                Some((j, w)) => (j[i], w[i]),
+                None => top_four(self.transferred_weights(part, i)),
+            };
+            let samples = if knees {
+                &mut self.knees
+            } else {
+                &mut self.soles[usize::from(part.positions[i][0] > 0.)]
+            };
+            samples.push(SupportPoint {
+                rest: part.positions[i].into(),
+                joints,
+                weights,
+            });
+        }
+    }
+
+    fn lowest(points: &[SupportPoint], pose: &[Mat4]) -> f32 {
+        let mut lowest = 0_f32;
+        for point in points {
+            let mut y = 0.;
+            for (joint, weight) in point.joints.into_iter().zip(point.weights) {
+                if weight > 0. {
+                    let m = &pose[joint as usize];
+                    y += (m.x_axis.y * point.rest.x
+                        + m.y_axis.y * point.rest.y
+                        + m.z_axis.y * point.rest.z
+                        + m.w_axis.y)
+                        * weight;
+                }
+            }
+            lowest = lowest.min(y);
+        }
+        lowest
+    }
+
+    // Preserve the authored jump and horizontal travel. Lift only frames
+    // whose fitted soles or bent knees would pass through the floor.
+    fn clear_floor(&self, pose: &mut [Mat4]) {
+        let lowest = self
+            .soles
+            .iter()
+            .chain([&self.knees])
+            .map(|points| Self::lowest(points, pose))
+            .fold(0., f32::min);
+        if lowest < 0. {
+            for matrix in pose {
+                matrix.w_axis.y -= lowest;
+            }
+        }
+    }
+
+    fn uses_stance(clip: &str) -> bool {
+        matches!(
+            clip,
+            "walk"
+                | "walk_slouch"
+                | "run"
+                | "carry_walk"
+                | "push"
+                | "ual1:Walk_Formal_Loop"
+                | "sit_idle"
+                | "ual1:Sitting_Talking_Loop"
+        )
+    }
+
+    // glTF interpolates local joint rotations, so two clear shoe poses
+    // can still sweep through the ground. Only subdivide intervals with
+    // a measured dip, keeping the original samples and clip duration.
+    pub(crate) fn refine_stance_keys(
+        &self,
+        clip: &str,
+        times: &mut Vec<f32>,
+        frames: &mut Vec<Vec<Mat4>>,
+    ) {
+        if !Self::uses_stance(clip) || self.needs_bare_feet() {
+            return;
+        }
+        let mut mid = vec![Mat4::IDENTITY; self.bones.len()];
+        let mut i = 0;
+        while i + 1 < times.len() {
+            let (a, b) = (times[i], times[i + 1]);
+            if b - a > 1. / 100. {
+                let local = |frame: &[Mat4], j: usize| {
+                    let world = frame[j] * self.bind_world[j];
+                    self.bones[j]
+                        .parent
+                        .map_or(world, |p| (frame[p] * self.bind_world[p]).inverse() * world)
+                };
+                for (j, bone) in self.bones.iter().enumerate() {
+                    let left = local(&frames[i], j);
+                    let right = local(&frames[i + 1], j);
+                    let rotation = Quat::from_mat4(&left)
+                        .normalize()
+                        .slerp(Quat::from_mat4(&right).normalize(), 0.5);
+                    let origin = (left.w_axis + right.w_axis).truncate() * 0.5;
+                    let transform = Mat4::from_rotation_translation(rotation, origin);
+                    mid[j] = bone.parent.map_or(transform, |p| mid[p] * transform);
+                }
+                for (world, inverse) in mid.iter_mut().zip(&self.inverse_bind) {
+                    *world *= *inverse;
+                }
+                if self
+                    .soles
+                    .iter()
+                    .any(|points| Self::lowest(points, &mid) < -0.00125)
+                {
+                    let time = (a + b) * 0.5;
+                    times.insert(i + 1, time);
+                    // Correct the interpolated glTF pose itself. Resampling
+                    // the source here can introduce an extra hip or knee
+                    // key that was absent from the original exported arc.
+                    self.ease_toe_roll(&mut mid);
+                    self.fit_stance(&mut mid);
+                    frames.insert(i + 1, mid.clone());
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // At toe-off the leg can be nearly straight. A millimetre of
+    // vertical ankle translation then demands a disproportionate knee
+    // bend. Ease a pitched shoe around the ankle at the inserted sample.
+    fn ease_toe_roll(&self, pose: &mut [Mat4]) {
+        for (side, leg) in self.legs.iter().enumerate() {
+            let Some([_, _, foot]) = *leg else { continue };
+            let ankle = pose[foot].transform_point3(self.bones[foot].head);
+            let forward = pose[foot].transform_vector3(Vec3::Z);
+            if forward.y >= -0.25 {
+                continue;
+            }
+            let mut lowest = Vec3::ZERO;
+            for point in &self.soles[side] {
+                let mut p = Vec3::ZERO;
+                for (j, w) in point.joints.into_iter().zip(point.weights) {
+                    if w > 0. {
+                        p += pose[j as usize].transform_point3(point.rest) * w;
+                    }
+                }
+                if p.y < lowest.y {
+                    lowest = p;
+                }
+            }
+            if lowest.y >= 0. {
+                continue;
+            }
+            let arm = (lowest - ankle).cross(Vec3::Y);
+            let distance = arm.length();
+            if distance < 0.04 {
+                continue;
+            }
+            let rotation = Quat::from_axis_angle(arm / distance, (-lowest.y / distance).min(0.065));
+            self.move_branch(
+                pose,
+                foot,
+                Mat4::from_rotation_translation(rotation, ankle - rotation * ankle),
+            );
+        }
+    }
+
+    fn clear_denim(&self, pose: &mut [Mat4], clip: &str) -> Vec3 {
+        let mut shift = Vec3::ZERO;
+        let mut legs = 0;
+        for &leg in self.legs.iter().flatten() {
+            let [upper, _, foot] = leg;
+            let hip = pose[upper].transform_point3(self.bones[upper].head);
+            let start = pose[foot];
+            let ankle = start.transform_point3(self.bones[foot].head);
+            self.ease_bend(pose, leg, if clip == "sit_idle" { 1.05 } else { 1.18 });
+            if !matches!(clip, "sit_idle" | "ual1:Sitting_Talking_Loop" | "pick_up" | "ual2:Farm_PlantSeed") {
+                continue;
+            }
+            legs += 1;
+            let shifted = pose[foot].transform_point3(self.bones[foot].head);
+            if shifted.distance_squared(ankle) < 1e-10 {
+                continue;
+            }
+            // During a squat both feet are planted. Move the hips back
+            // over them instead of sliding the boots across the floor.
+            if clip == "pick_up" {
+                shift += ankle - shifted;
+            } else {
+                // Seated and kneeling poses need independent ankle heights.
+                let ray = shifted - hip;
+                if let Some(dir) = Vec3::new(ray.x, 0., ray.z).try_normalize() {
+                    let dy = ankle.y - hip.y;
+                    let distance = (ray.length_squared() - dy * dy).max(0.).sqrt();
+                    let target = dir * distance + Vec3::Y * dy;
+                    if let Some(unit) = target.try_normalize() {
+                        let turn = Quat::from_rotation_arc(ray.normalize(), unit);
+                        self.move_branch(pose, upper, Mat4::from_rotation_translation(turn, hip - turn * hip));
+                    }
+                }
+            }
+            // Retain the original foot orientation after both rotations.
+            let end = pose[foot];
+            let delta = end.transform_point3(self.bones[foot].head) - ankle;
+            self.move_branch(pose, foot, Mat4::from_translation(delta) * start * end.inverse());
+        }
+        if legs > 0 && clip == "pick_up" {
+            shift /= legs as f32;
+            for matrix in pose {
+                matrix.w_axis += shift.extend(0.);
+            }
+        }
+        shift
+    }
+
+    // Preserve the hip anchor and the travelling foot's horizontal track.
+    // Bend the leg in its current plane and keep the ankle's world rotation.
+    fn fit_stance(&self, pose: &mut [Mat4]) {
+        for (side, leg) in self.legs.iter().enumerate() {
+            let Some([upper, lower, foot]) = *leg else {
+                continue;
+            };
+            let depth = -Self::lowest(&self.soles[side], pose);
+            if depth <= 0. {
+                continue;
+            }
+            let [hip, knee, ankle] =
+                [upper, lower, foot].map(|i| pose[i].transform_point3(self.bones[i].head));
+            let target = ankle + Vec3::Y * depth;
+            let thigh = knee - hip;
+            let shin = ankle - knee;
+            let span = target - hip;
+            let distance = span.length();
+            if distance < 0.001 || thigh.length_squared() < 1e-6 || shin.length_squared() < 1e-6 {
+                continue;
+            }
+            if distance <= (thigh.length() - shin.length()).abs()
+                || distance > thigh.length() + shin.length()
+            {
+                continue;
+            }
+            let axis = span / distance;
+            let reach = (thigh.length_squared() - shin.length_squared() + distance.powi(2))
+                / (2. * distance);
+            let height = (thigh.length_squared() - reach.powi(2)).max(0.).sqrt();
+            // Near extension a tiny bend can point almost anywhere. Use
+            // the shin's forward direction to stabilise the knee plane.
+            let forward = (pose[lower] * self.bind_world[lower])
+                .transform_vector3(Vec3::Z)
+                .reject_from_normalized(axis)
+                .normalize_or_zero();
+            let bend = thigh.reject_from_normalized(axis);
+            let hint = (thigh.length() * 0.065 - bend.dot(forward)).max(0.);
+            let Some(pole) = (bend + forward * hint).try_normalize() else {
+                continue;
+            };
+            let bent = axis * reach + pole * height;
+            if bent.length_squared() < 1e-6 || (span - bent).length_squared() < 1e-6 {
+                continue;
+            }
+            let a = Quat::from_rotation_arc(thigh.normalize(), bent.normalize());
+            let b = Quat::from_rotation_arc(shin.normalize(), (span - bent).normalize());
+            let turn = |r: Quat, p: Vec3| Mat4::from_rotation_translation(r, p - r * p);
+            self.move_branch(pose, upper, turn(a, hip));
+            self.move_branch(pose, lower, turn(b * a.inverse(), hip + bent));
+            self.move_branch(pose, foot, turn(b.inverse(), target));
+        }
+    }
+
+    // A deep fold can press the collar and upper arms through both knees.
+    // Ease the lumbar bend without moving the feet, pelvis or root track.
+    fn clear_folded_thighs(
+        &self,
+        pose: &mut [Mat4],
+        sides: [[usize; 5]; 2],
+        torso: [usize; 2],
+        clip: &str,
+    ) {
+        let [base, neck] = torso.map(|i| pose[i].transform_point3(self.bones[i].head));
+        let up = (neck - base).normalize_or_zero();
+        let width = |slot: usize| {
+            let [r, l] = sides.map(|j| self.bones[j[slot]].head);
+            r.distance(l)
+        };
+        // Broad shoulders sweep farther through the fold while turning.
+        // Scale the allowance by shoulder span relative to hip spacing.
+        let broad = ((width(0) / width(3).max(0.001) - 1.25) * 1.8).clamp(0., 1.);
+        let (axis, angle) = match clip {
+            "pick_up" | "ual1:Idle_Tired_Loop" | "ual2:Farm_PlantSeed" | "ual2:OverhandThrow" => {
+                let limit = if clip == "ual2:OverhandThrow" {
+                    0.18 + 0.19 * broad
+                } else if clip == "ual2:Farm_PlantSeed" {
+                    0.42 + 0.19 * broad
+                } else {
+                    0.42
+                };
+                let bend = ((0.82 - up.y) / 0.49).clamp(0., 1.);
+                (up.cross(Vec3::Y), limit * bend * bend * (3. - 2. * bend))
+            }
+            "ual1:Kick" => {
+                // Let the torso lean away as the knee rises, avoiding a
+                // sudden shoulder correction when the knee passes the hand.
+                let [_, _, _, hip, knee] =
+                    sides[0].map(|i| pose[i].transform_point3(self.bones[i].head));
+                let other = sides[1][3];
+                let lift = ((knee - hip).normalize_or_zero().y + 0.4).clamp(0., 1.);
+                (
+                    hip - pose[other].transform_point3(self.bones[other].head),
+                    (0.19 + 0.24 * broad) * lift,
+                )
+            }
+            _ => return,
+        };
+        if angle > 0.
+            && let Some(axis) = axis.try_normalize()
+        {
+            let turn = Quat::from_axis_angle(axis, angle);
+            self.move_branch(
+                pose,
+                torso[0],
+                Mat4::from_rotation_translation(turn, base - turn * base),
+            );
+            if matches!(
+                clip,
+                "pick_up" | "ual2:Farm_PlantSeed" | "ual2:OverhandThrow"
+            ) {
+                for [arm, elbow, hand, _, _] in sides {
+                    let wrist = pose[hand].transform_point3(self.bones[hand].head);
+                    let target = base + turn.inverse() * (wrist - base);
+                    self.restore_reach(pose, arm, elbow, hand, target);
+                }
+            }
+        }
+    }
+
+    // Keep the wrist close to the authored reach when the chest rises.
+    // Extend in the original elbow plane before pointing at the target.
+    fn restore_reach(
+        &self,
+        pose: &mut [Mat4],
+        arm: usize,
+        elbow: usize,
+        hand: usize,
+        target: Vec3,
+    ) {
+        let [a, e, w] = [arm, elbow, hand].map(|i| pose[i].transform_point3(self.bones[i].head));
+        let upper = e - a;
+        let lower = w - e;
+        let goal = target - a;
+        let span = upper.length() * lower.length();
+        if span < 1e-6 {
+            return;
+        }
+        if goal.length_squared() > (w - a).length_squared()
+            && let Some(axis) = lower.cross(upper).try_normalize()
+        {
+            let cos = (goal.length_squared() - upper.length_squared() - lower.length_squared())
+                / (2. * span);
+            let bend = upper.angle_between(lower);
+            let delta = (bend - cos.clamp(-1., 0.98).acos()).max(0.);
+            let extend = Quat::from_axis_angle(axis, delta);
+            self.move_branch(
+                pose,
+                elbow,
+                Mat4::from_rotation_translation(extend, e - extend * e),
+            );
+        }
+        let reach = pose[hand].transform_point3(self.bones[hand].head) - a;
+        if let (Some(from), Some(to)) = (reach.try_normalize(), goal.try_normalize()) {
+            let aim = Quat::from_rotation_arc(from, to);
+            self.move_branch(pose, arm, Mat4::from_rotation_translation(aim, a - aim * a));
+        }
+    }
+
+    // Secondary gestures can bring a relaxed hand through a wide trouser
+    // leg. Use the posed thigh as a capsule, so the clearance follows a
+    // seated or crouching knee. Rotate the entire arm around the shoulder.
+    fn clear_wide_legs(&self, pose: &mut [Mat4], sides: [[usize; 5]; 2], clearance: f32) {
+        for (side, joints) in sides.iter().enumerate() {
+            let [arm, _, hand, _, _] = *joints;
+            let [shoulder, elbow, wrist, hip, knee] =
+                joints.map(|i| pose[i].transform_point3(self.bones[i].head));
+            let other = sides[1 - side][3];
+            let across = hip - pose[other].transform_point3(self.bones[other].head);
+            let thigh = knee - hip;
+            let length = thigh.length();
+            if length < 0.001 {
+                continue;
+            }
+            let (digit, tip) = self.fingertips[side].unwrap_or_else(|| {
+                let bone = &self.bones[hand];
+                (hand, bone.head.lerp(bone.tail, 1.65))
+            });
+            let tip = pose[digit].transform_point3(tip);
+            let mut angle = 0.0_f32;
+            let mut turn_axis = Vec3::ZERO;
+            for point in [
+                elbow,
+                elbow.lerp(wrist, 0.5),
+                wrist,
+                wrist.lerp(tip, 0.5),
+                tip,
+            ] {
+                let t = ((point - hip).dot(thigh) / length.powi(2)).clamp(0., 1.);
+                let offset = point - (hip + thigh * t);
+                let radius = length * (clearance - 0.055 * t);
+                let reach = point - shoulder;
+                let overlap = (radius - offset.length()).max(0.);
+                // Bias towards the outside of the leg when the hand is
+                // buried, but let a hand crossing the belly move forward.
+                let away = offset + across * 0.55;
+                turn_axis += reach.cross(away) * overlap;
+                angle = angle.max(overlap / reach.length().max(0.01));
+            }
+            if let Some(axis) = turn_axis.try_normalize() {
+                let rotation = Quat::from_axis_angle(axis, 0.43 * (angle * 3.65).tanh());
+                let turn =
+                    Mat4::from_rotation_translation(rotation, shoulder - rotation * shoulder);
+                self.move_branch(pose, arm, turn);
+            }
+        }
+    }
+
+    // Ease the final part of elbow or wrist flexion about a fixed pivot.
+    // For a terminal hand use its tail instead of a child joint.
+    fn ease_bend(&self, pose: &mut [Mat4], joints: [usize; 3], bend: f32) {
+        let [a, b, c] = joints;
+        let start = pose[a].transform_point3(self.bones[a].head);
+        let pivot = pose[b].transform_point3(self.bones[b].head);
+        let end = if b == c { self.bones[c].tail } else { self.bones[c].head };
+        let upper = pivot - start;
+        let lower = pose[c].transform_point3(end) - pivot;
+        let axis = lower.cross(upper);
+        let angle = axis.length().atan2(lower.dot(upper));
+
+        if angle > bend
+            && let Some(axis) = axis.try_normalize()
+        {
+            let target = bend + 0.19 * ((angle - bend) / 0.19).tanh();
+            let rotation = Quat::from_axis_angle(axis, angle - target);
+            let turn = Mat4::from_rotation_translation(rotation, pivot - rotation * pivot);
+            self.move_branch(pose, joints[1], turn);
+        }
+    }
+
+    // In a deep stoop the hanging hands can cross the opposite cuff.
+    // Use the posed shoulder line so turning the spine does not introduce
+    // an offset on the outside arm.
+    fn clear_dropped_cuffs(&self, pose: &mut [Mat4], hips: usize) {
+        let [Some(right), Some(left)] = self.coat_arms else { return };
+        let [r, l] = [right[0], left[0]].map(|i| pose[i].transform_point3(self.bones[i].head));
+        let across = (l - r).normalize_or_zero();
+        let forward = pose[hips].transform_vector3(Vec3::Z).normalize_or_zero();
+        for ([arm, _, wrist], pivot, outward) in [(right, r, -across), (left, l, across)] {
+            // Keep the wrists apart, then carry the forearms in front
+            // of the jacket hem as the sleeves drop past the waistband.
+            for (axis, clearance, limit) in [(outward, 0.07, 0.12), (forward, 0.61, 0.23)] {
+                let hand = pose[wrist].transform_point3(self.bones[wrist].head);
+                let reach = (hand - pivot).normalize_or_zero();
+                let gap = (clearance - reach.dot(axis)).max(0.);
+                if gap > 0. && let Some(turn_axis) = reach.cross(axis).try_normalize() {
+                    let turn = Quat::from_axis_angle(turn_axis, limit * (gap / 0.16).tanh());
+                    self.move_branch(pose, arm, Mat4::from_rotation_translation(turn, pivot - turn * pivot));
+                }
+            }
+        }
+    }
+
+    // Long vest sleeves and the fitted gauntlet meet at the wrist.
+    // Work on the two branches only, never the mesh or the finger curls.
+    fn clear_gauntlets(&self, pose: &mut [Mat4], clip: &str) {
+        for (side, arm) in self.coat_arms.iter().enumerate() {
+            let Some([_, elbow, wrist]) = *arm else { continue };
+            let (joint, turn) = if clip == "cry" {
+                // Open the tucked forearms just enough to bring the
+                // fingertips in front of the lapels as the head drops.
+                (elbow, Quat::from_rotation_y(if side == 0 { -0.16 } else { 0.16 }))
+            } else {
+                // In both clips the right palm turns into its cuff. Leave
+                // the supporting hand and its grip exactly as authored.
+                if side != 0 { continue; }
+                // Ease the wrist toward the forearm while keeping the
+                // elbows and the distance between the wrists unchanged.
+                let rest = Quat::from_mat4(&pose[elbow]) * Quat::from_mat4(&pose[wrist]).inverse();
+                let amount = if clip == "ual2:Idle_FoldArms_Loop" { 0.55 } else { 0.38 };
+                (wrist, Quat::IDENTITY.slerp(rest.normalize(), amount))
+            };
+            let pivot = pose[joint].transform_point3(self.bones[joint].head);
+            self.move_branch(pose, joint, Mat4::from_rotation_translation(turn, pivot - turn * pivot));
+        }
+    }
+
+    fn clear_pullover(&self, pose: &mut [Mat4], torso: [usize; 2], depth: f32, tucked: bool) {
+        let [base, neck] = torso.map(|i| pose[i].transform_point3(self.bones[i].head));
+        let height = base.distance(neck).max(0.001);
+        let up = (neck - base) / height;
+        let lateral = pose[torso[0]].transform_vector3(Vec3::X);
+        let front = lateral.cross(up).normalize_or_zero();
+        let across = up.cross(front);
+        for (side, joints) in self.coat_arms.iter().enumerate() {
+            let Some([arm, elbow, wrist]) = *joints else { continue };
+            // A stooped shoulder can put the upper arm across the side seam
+            // even when the elbow is outside the torso. Keep a small outward
+            // slant on the upper sleeve as the arm drops past the ribs.
+            if self.rolled_cuffs && !tucked {
+                let shoulder = pose[arm].transform_point3(self.bones[arm].head);
+                let bend = pose[elbow].transform_point3(self.bones[elbow].head);
+                let outward = across * if side == 0 { -1. } else { 1. };
+                let direction = (bend - shoulder).normalize_or_zero();
+                let lowered = (-direction.dot(up) * 1.75).clamp(0., 1.);
+                let shortfall = (0.52 - direction.dot(outward)).max(0.);
+                if let Some(axis) = direction.cross(outward).try_normalize() {
+                    let angle = lowered * 0.48 * (shortfall / 0.30).tanh();
+                    let rotation = Quat::from_axis_angle(axis, angle);
+                    self.move_branch(pose, arm, Mat4::from_rotation_translation(
+                        rotation, shoulder - rotation * shoulder));
+                }
+            }
+            // Let the elbow lead. Then unfold the forearm only as far as
+            // needed to keep the hand on the outside of the knitted front.
+            for joint in [arm, elbow] {
+                let pivot = pose[joint].transform_point3(self.bones[joint].head);
+                let hand = pose[wrist].transform_point3(self.bones[wrist].head);
+                let bend = pose[elbow].transform_point3(self.bones[elbow].head);
+                let (digit, end) = self.fingertips[side].unwrap_or((wrist, self.bones[wrist].tail));
+                let tip = pose[digit].transform_point3(end);
+                let mut correction = Vec3::ZERO;
+                let mut angle = 0_f32;
+                for point in [bend, bend.lerp(hand, 0.5), hand, hand.lerp(tip, 0.6), tip] {
+                    let q = (point - base) / height;
+                    let y = q.dot(up);
+                    let x = q.dot(across);
+                    let (ease, taper) = if tucked { (0.17, 0.46) } else { (0.23, 0.38) };
+                    let radius = depth + ease - taper * (y - 0.52).max(0.);
+                    let delta = front * q.dot(front) + across * x;
+                    let gap = (radius - delta.length()).max(0.)
+                        * ((y + 0.38) * 5.).clamp(0., 1.) * ((1.16 - y) * 5.).clamp(0., 1.);
+                    if gap <= 0. { continue; }
+                    let reach = point - pivot;
+                    if reach.length_squared() < 0.0001 { continue; }
+                    let normal = (delta + front * 0.22).normalize_or_zero();
+                    correction += reach.cross(normal) * gap;
+                    angle = angle.max(gap * height / reach.length().max(0.1));
+                }
+                if let Some(axis) = correction.try_normalize() {
+                    let cap = if joint == arm { 0.53 } else { 0.78 };
+                    let rotation = Quat::from_axis_angle(axis, cap * (1.38 * angle / cap).tanh());
+                    let turn = Mat4::from_rotation_translation(rotation, pivot - rotation * pivot);
+                    self.move_branch(pose, joint, turn);
+                }
+            }
+        }
+    }
+
+    // A rolled sleeve needs space between the elbow and ribcage as
+    // the arm comes forward. Use the shoulder frame so a turning torso
+    // doesn't change the clearance. Leave the outgoing swing alone.
+    fn clear_rolled_sleeves(&self, pose: &mut [Mat4], clip: &str) {
+        for (side, arm) in self.coat_arms.iter().enumerate() {
+            let Some([i, elbow, wrist]) = *arm else {
+                continue;
+            };
+            let bone = &self.bones[i];
+            let sign = if side == 0 { -1. } else { 1. };
+            let Some(parent) = bone.parent else { continue };
+            let torso = Quat::from_mat4(&pose[parent]);
+            let axis = torso.inverse() * pose[i].transform_vector3(bone.rotation * Vec3::Y);
+            // A stooped torso brings the forearm inward across the waist.
+            let clearance = if clip == "walk_slouch" { 0.595 } else { 0.555 };
+            // The straight-arm bind places the inner arm closer to the
+            // torso after retargeting. Allow for that loss of clearance.
+            let bind_margin = if self.rest_pose.eq_ignore_ascii_case("T") {
+                0.045
+            } else {
+                0.
+            };
+            let shortfall = clearance + bind_margin - sign * axis.x;
+            if axis.y < -0.45 && shortfall > 0. {
+                let extra = (shortfall / -axis.y).min(0.16);
+                let rotation = Quat::from_axis_angle(torso * Vec3::Z, sign * extra);
+                let pivot = pose[i].transform_point3(bone.head);
+                self.move_branch(
+                    pose,
+                    i,
+                    Mat4::from_rotation_translation(rotation, pivot - rotation * pivot),
+                );
+            }
+            // The trailing forearm passes close to the hem during a
+            // slouch. Rotate towards the outside in the arm's own plane.
+            if matches!(clip, "run" | "walk_slouch") {
+                let pivot = pose[elbow].transform_point3(self.bones[elbow].head);
+                let hand = pose[wrist].transform_point3(self.bones[wrist].head);
+                let outward = torso * Vec3::X * sign;
+                let direction = (hand - pivot).normalize_or_zero();
+                if let Some(axis) = direction.cross(outward).try_normalize() {
+                    let extra = match clip {
+                        "run" if self.rest_pose.eq_ignore_ascii_case("T") => 0.15,
+                        "run" => 0.09,
+                        _ => 0.075,
+                    };
+                    let rotation = Quat::from_axis_angle(axis, extra);
+                    self.move_branch(
+                        pose,
+                        elbow,
+                        Mat4::from_rotation_translation(rotation, pivot - rotation * pivot),
+                    );
+                }
+            }
+        }
+    }
+
+    // Retarget at sampling time so the exported channels and live preview
+    // use the same arm swing and knee range. Other garments pay no pose cost.
+    fn clothed_stride(&self, pose: &mut [Mat4], run: bool) {
+        if self.stride_clearance == 0. {
+            // Only the fingertips brush a straight coat tail. Swing from
+            // the elbow to leave the collar, shoulders and stride alone.
+            for (i, bone) in self.bones.iter().enumerate() {
+                let sign = match bone.name.as_str() {
+                    "LeftForeArm" | "lowerarm01.L" => 1.,
+                    "RightForeArm" | "lowerarm01.R" => -1.,
+                    _ => continue,
+                };
+                let Some(parent) = bone.parent else { continue };
+                let direction =
+                    pose[parent].transform_vector3(self.bones[parent].rotation * Vec3::Y);
+                let trailing = (0.55 - 2.4 * direction.z).clamp(if run { 0. } else { 0.42 }, 1.);
+                let rotation = Quat::from_rotation_z(sign * trailing * 0.18);
+                let pivot = pose[i].transform_point3(bone.head);
+                self.move_branch(
+                    pose,
+                    i,
+                    Mat4::from_rotation_translation(rotation, pivot - rotation * pivot),
+                );
+            }
+            return;
+        }
+        for (i, bone) in self.bones.iter().enumerate() {
+            let mut adjusted_foot = None;
+            let rotation = match bone.name.as_str() {
+                "LeftArm" | "RightArm" | "upperarm01.L" | "upperarm01.R" => {
+                    let sign = if matches!(bone.name.as_str(), "LeftArm" | "upperarm01.L") {
+                        1.
+                    } else {
+                        -1.
+                    };
+                    // Only push the trailing hand out. Keep the lifted arm
+                    // free to swing across the front of the chest.
+                    let down = pose[i].transform_vector3(bone.rotation * Vec3::Y);
+                    let trailing = (0.55 - 2.4 * down.z).clamp(if run { 0. } else { 0.42 }, 1.);
+                    // Use the measured flare to clear wider skirts on the
+                    // forward pass too, where the fingertips cross the hip.
+                    let ease = (1. - trailing) * self.stride_clearance;
+                    Quat::from_rotation_z(sign * (trailing * if run { 0.31 } else { 0.23 } + ease))
+                }
+                "LeftLeg" | "RightLeg" | "lowerleg01.L" | "lowerleg01.R" if run && self.limit_kick => {
+                    let Some(parent) = bone.parent else { continue };
+                    let current = Quat::from_mat4(&pose[i]);
+                    let relative = current * Quat::from_mat4(&pose[parent]).inverse();
+                    let swing = relative.to_scaled_axis();
+                    let angle = swing.length();
+                    if angle < 0.88 {
+                        continue;
+                    }
+                    // Ease into a shorter kick. A planted foot must never
+                    // be dragged by a cloth correction.
+                    let Some(foot) = self.bones.iter().position(|b| {
+                        b.parent == Some(i)
+                            && matches!(
+                                b.name.as_str(),
+                                "LeftFoot" | "RightFoot" | "foot.L" | "foot.R"
+                            )
+                    }) else {
+                        continue;
+                    };
+                    let ankle = pose[foot].transform_point3(self.bones[foot].head);
+                    let lift = ((ankle.y - self.bones[foot].head.y) / 0.19).clamp(0., 1.);
+                    if lift <= 0. {
+                        continue;
+                    }
+                    adjusted_foot = Some(foot);
+                    let target = 0.88 + 0.08 * ((angle - 0.88) / 0.08).tanh();
+                    Quat::from_scaled_axis(swing * ((target / angle - 1.) * lift))
+                }
+                _ => continue,
+            };
+            let pivot = pose[i].transform_point3(bone.head);
+            let turn = Mat4::from_rotation_translation(rotation, pivot - rotation * pivot);
+            self.move_branch(pose, i, turn);
+            if let Some(foot) = adjusted_foot {
+                // Shortening the kick lowers the ankle. Limit toe-down pitch
+                // by the air left beneath the sole, without moving the knee.
+                let rest = self.bones[foot].head;
+                let ankle = pose[foot].transform_point3(rest);
+                let forward = pose[foot].transform_vector3(Vec3::Z);
+                let toe_reach = 2.2 * rest.y.max(0.06);
+                let limit = ((ankle.y - rest.y - 0.025) / toe_reach)
+                    .clamp(0., 1.)
+                    .asin();
+                let correction = (-forward.y.clamp(-1., 1.).asin() - limit)
+                    .clamp(0., rotation.to_scaled_axis().length());
+                if correction > 0. {
+                    let axis = forward.cross(Vec3::Y).normalize_or(-Vec3::X);
+                    let rotation = Quat::from_axis_angle(axis, correction);
+                    self.move_branch(
+                        pose,
+                        foot,
+                        Mat4::from_rotation_translation(rotation, ankle - rotation * ankle),
+                    );
+                }
+            }
+        }
+    }
+
+    // Ordered skeletons include fingers and toes below their limb.
+    fn move_branch(&self, pose: &mut [Mat4], root: usize, turn: Mat4) {
+        for (j, m) in pose.iter_mut().enumerate().skip(root) {
+            let mut k = j;
+            while k > root {
+                let Some(parent) = self.bones[k].parent else {
+                    break;
+                };
+                k = parent;
+            }
+            if k == root {
+                *m = turn * *m;
+            }
+        }
+    }
+
+    fn sample_unconstrained(&self, clip: &str, time: f32, wrap: bool) -> Vec<Mat4> {
         let bank = if self.kind == "full" && self.rest_pose.eq_ignore_ascii_case("T") {
             &self.motions.full_t_clips
         } else if self.kind == "full" {
@@ -606,22 +2224,32 @@ impl NativeRig {
         weights: &[[f32; 4]],
         matrices: &[Mat4],
     ) -> Vec<[f32; 3]> {
-        positions
-            .iter()
-            .enumerate()
-            .map(|(vertex, position)| {
-                let joints = joints.get(vertex).copied().unwrap_or([0; 4]);
-                let weights = weights.get(vertex).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
-                let mut output = Vec3::ZERO;
-                for influence in 0..4 {
-                    if let Some(matrix) = matrices.get(joints[influence] as usize) {
-                        output +=
-                            matrix.transform_point3(Vec3::from(*position)) * weights[influence];
-                    }
+        let mut result = Vec::with_capacity(positions.len());
+        self.skin_positions_into(positions, joints, weights, matrices, &mut result);
+        result
+    }
+
+    pub(crate) fn skin_positions_into(
+        &self,
+        positions: &[[f32; 3]],
+        joints: &[[u16; 4]],
+        weights: &[[f32; 4]],
+        matrices: &[Mat4],
+        result: &mut Vec<[f32; 3]>,
+    ) {
+        result.clear();
+        result.extend(positions.iter().enumerate().map(|(vertex, position)| {
+            let joints = joints.get(vertex).copied().unwrap_or([0; 4]);
+            let weights = weights.get(vertex).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
+            let mut output = Vec3::ZERO;
+            for (joint, weight) in joints.into_iter().zip(weights) {
+                // Rigid attachments and sparse blends pad unused slots with zero.
+                if weight != 0.0 && let Some(matrix) = matrices.get(joint as usize) {
+                    output += matrix.transform_point3(Vec3::from(*position)) * weight;
                 }
-                output.to_array()
-            })
-            .collect()
+            }
+            output.to_array()
+        }));
     }
 
     fn bind_pose(&self) -> Vec<Mat4> {
@@ -633,9 +2261,12 @@ impl NativeRig {
     }
     fn rigid_joint_index(&self, requested: &str) -> Option<usize> {
         let aliases: &[&str] = match requested {
+            "Head" | "head" => &["Head", "head"],
+            "Hips" => &["Hips", "spine05", "root"],
             "WeaponR" => &["WeaponR"],
             "RightHand" | "wrist.R" => &["RightHand", "wrist.R"],
             "LeftHand" | "wrist.L" => &["LeftHand", "wrist.L"],
+            "LeftForeArm" => &["LeftForeArm", "lowerarm02.L", "lowerarm01.L"],
             "Spine2" | "chest" | "Chest" | "spine02" => {
                 &["Spine2", "spine02", "spine03", "spine04"]
             }
@@ -1226,6 +2857,92 @@ fn base_skin(
         weights.push(w);
     }
     Ok((joints, weights))
+}
+
+/// Repositions each visible toe pivot onto the Foot/ToeBase skin boundary.
+/// Cartoon hm08 offsets move that boundary without updating the old helper
+/// landmark, whereas UAL's `ball_*` channels rotate about this target pivot.
+fn refit_toe_pivots(
+    lib: &NativeLibrary,
+    coords: &[[f32; 3]],
+    floor: f32,
+    bones: &mut [NativeBone],
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    strength: f32,
+) -> Result<(), String> {
+    let faces = array(&lib.base, "faceVerts")?.u32()?;
+    if faces.len() % 4 != 0 {
+        return Err("base face topology is not quad-aligned".into());
+    }
+    let index = |names: &[&str], bones: &[NativeBone]| {
+        bones
+            .iter()
+            .position(|bone| names.contains(&bone.name.as_str()))
+    };
+    for (foot_names, toe_names) in [
+        (
+            &["LeftFoot", "foot.L"][..],
+            &["LeftToeBase", "toe1-1.L"][..],
+        ),
+        (
+            &["RightFoot", "foot.R"][..],
+            &["RightToeBase", "toe1-1.R"][..],
+        ),
+    ] {
+        let (Some(foot), Some(toe)) = (index(foot_names, bones), index(toe_names, bones)) else {
+            continue;
+        };
+        let mut sum = Vec3::ZERO;
+        let mut count = 0_u32;
+        for face in faces.chunks_exact(4) {
+            for edge in face
+                .iter()
+                .copied()
+                .zip(face.iter().copied().cycle().skip(1))
+                .take(4)
+            {
+                let (a, b) = (edge.0 as usize, edge.1 as usize);
+                if a >= coords.len() || b >= coords.len() || a >= joints.len() || b >= joints.len()
+                {
+                    continue;
+                }
+                let af = skin_weight(joints[a], weights[a], foot as u16);
+                let at = skin_weight(joints[a], weights[a], toe as u16);
+                let bf = skin_weight(joints[b], weights[b], foot as u16);
+                let bt = skin_weight(joints[b], weights[b], toe as u16);
+                if (af > 0.5 && bt > 0.5) || (bf > 0.5 && at > 0.5) {
+                    sum += (Vec3::from(coords[a]) + Vec3::from(coords[b])) * 0.05
+                        - Vec3::Y * (floor * 0.1);
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 {
+            let pivot = bones[toe].head.lerp(sum / count as f32, strength);
+            if pivot.is_finite() && pivot.distance(bones[toe].tail) > 0.015 {
+                bones[foot].tail = pivot;
+                bones[toe].head = pivot;
+                let direction = bones[toe].tail - pivot;
+                if direction.length_squared() > 1e-10 {
+                    bones[toe].rotation = bone_frame(direction);
+                }
+                let direction = pivot - bones[foot].head;
+                if direction.length_squared() > 1e-10 {
+                    bones[foot].rotation = bone_frame(direction);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn skin_weight(joints: [u16; 4], weights: [f32; 4], wanted: u16) -> f32 {
+    joints
+        .into_iter()
+        .zip(weights)
+        .filter_map(|(joint, weight)| (joint == wanted).then_some(weight))
+        .sum()
 }
 
 fn array<'a>(pack: &'a crate::native_assets::Pack, name: &str) -> Result<&'a Array, String> {

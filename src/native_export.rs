@@ -48,9 +48,6 @@ fn valid_part(p: &NativePart) -> Result<(), String> {
     }
     Ok(())
 }
-fn normals(p: &NativePart) -> Vec<[f32; 3]> {
-    crate::native_normals::surface_normals(p, &p.positions)
-}
 
 fn color(m: &Value) -> [f32; 4] {
     let s = m["color"]
@@ -153,17 +150,22 @@ fn bytes<T: Copy>(v: &[T]) -> &[u8] {
 
 fn glb(c: &NativeCharacter, r: &AraRecipe, root: &Path) -> Result<Vec<u8>, String> {
     let rig = c.rig.as_ref().filter(|_| r.export.mode != "static");
+    // The fitted character owns its morph data and channel layout.
+    // The export job can change animation clips and the output mode.
+    let face_shapes = c.recipe.params["faceShapes"] == true;
     let mut bin = Vec::new();
     let mut views = vec![];
     let mut acc = vec![];
     let mut images = vec![];
     let mut textures = vec![];
-    let mut mats = vec![];
+    let mut mats: Vec<Value> = vec![];
+    let mut sources: Vec<&Value> = vec![];
     let mut meshes = vec![];
     let mut skinned_meshes = vec![];
     for p in &c.parts {
         valid_part(p)?;
-        let n = normals(p);
+        let groups = crate::native_normals::NormalGroups::new(p);
+        let n = groups.evaluate(&p.indices, &p.positions);
         let (min, max) = p.positions.iter().fold(
             ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
             |(mut lo, mut hi), q| {
@@ -214,50 +216,65 @@ fn glb(c: &NativeCharacter, r: &AraRecipe, root: &Path) -> Result<Vec<u8>, Strin
             p.indices.len(),
             None,
         );
-        let tex = texture(&p.material, root)?;
-        align(&mut bin);
-        let o = bin.len();
-        bin.extend(&tex);
-        let vi = views.len();
-        views.push(json!({"buffer":0,"byteOffset":o,"byteLength":tex.len()}));
-        let im = images.len();
-        images.push(json!({"bufferView":vi,"mimeType":"image/png"}));
-        textures.push(json!({"source":im}));
+        // Retain one material slot per part for the editor. Identical inputs
+        // (for example a hood and its shell) can reference the same images
+        // without decoding, recolouring and embedding their PNGs twice.
         let mi = mats.len();
-        let mut col = color(&p.material);
-        if p.material["pattern"].is_string() {
-            col[0] = 1.;
-            col[1] = 1.;
-            col[2] = 1.;
-        }
-        let metal = p.material["metallic"]
-            .as_f64()
-            .or_else(|| p.material["metalness"].as_f64())
-            .unwrap_or(0.) as f32;
-        mats.push(json!({"pbrMetallicRoughness":{"baseColorFactor":col,"metallicFactor":metal,"roughnessFactor":p.material["roughness"].as_f64().unwrap_or(0.8)as f32,"baseColorTexture":{"index":im}},"alphaMode":if p.material["alpha"].as_str()==Some("mask"){"MASK"}else if p.material["alpha"]=="blend"||col[3]<1.{"BLEND"}else{"OPAQUE"},"doubleSided":p.material["doubleSided"].as_bool().unwrap_or(false)}));
-        if let Some(normal) = p.material["normal"]
-            .as_str()
-            .or_else(|| p.material["normalMap"].as_str())
-        {
-            if native_texture_path(root, normal).is_some_and(|path| path.is_file()) {
-                let data = texture(&json!({"map":normal}), root)?;
-                align(&mut bin);
-                let offset = bin.len();
-                bin.extend(&data);
-                let view = views.len();
-                views.push(json!({"buffer":0,"byteOffset":offset,"byteLength":data.len()}));
-                let image = images.len();
-                images.push(json!({"bufferView":view,"mimeType":"image/png"}));
-                let tex = textures.len();
-                textures.push(json!({"source":image}));
-                mats[mi]["normalTexture"] = json!({"index":tex});
+        if let Some(index) = sources.iter().position(|&m| m == &p.material) {
+            mats.push(mats[index].clone());
+        } else {
+            let tex = texture(&p.material, root)?;
+            align(&mut bin);
+            let o = bin.len();
+            bin.extend(&tex);
+            let vi = views.len();
+            views.push(json!({"buffer":0,"byteOffset":o,"byteLength":tex.len()}));
+            let im = images.len();
+            images.push(json!({"bufferView":vi,"mimeType":"image/png"}));
+            textures.push(json!({"source":im}));
+            let mut col = color(&p.material);
+            if p.material["pattern"].is_string() {
+                col[0] = 1.;
+                col[1] = 1.;
+                col[2] = 1.;
+            }
+            let metal = p.material["metallic"]
+                .as_f64()
+                .or_else(|| p.material["metalness"].as_f64())
+                .unwrap_or(0.) as f32;
+            mats.push(json!({"pbrMetallicRoughness":{"baseColorFactor":col,"metallicFactor":metal,"roughnessFactor":p.material["roughness"].as_f64().unwrap_or(0.8)as f32,"baseColorTexture":{"index":im}},"alphaMode":if p.material["alpha"].as_str()==Some("mask"){"MASK"}else if p.material["alpha"]=="blend"||col[3]<1.{"BLEND"}else{"OPAQUE"},"doubleSided":p.material["doubleSided"].as_bool().unwrap_or(false)}));
+            if let Some(normal) = p.material["normal"]
+                .as_str()
+                .or_else(|| p.material["normalMap"].as_str())
+            {
+                if native_texture_path(root, normal).is_some_and(|path| path.is_file()) {
+                    let data = texture(&json!({"map":normal}), root)?;
+                    align(&mut bin);
+                    let offset = bin.len();
+                    bin.extend(&data);
+                    let view = views.len();
+                    views.push(json!({"buffer":0,"byteOffset":offset,"byteLength":data.len()}));
+                    let image = images.len();
+                    images.push(json!({"bufferView":view,"mimeType":"image/png"}));
+                    let tex = textures.len();
+                    textures.push(json!({"source":image}));
+                    mats[mi]["normalTexture"] = json!({"index":tex});
+                }
+            }
+            if let Some(glow) = p.material["emissive"].as_str() {
+                let converted = color(&json!({"color":glow}));
+                mats[mi]["emissiveFactor"] = json!([converted[0], converted[1], converted[2]]);
             }
         }
-        if let Some(glow) = p.material["emissive"].as_str() {
-            let converted = color(&json!({"color":glow}));
-            mats[mi]["emissiveFactor"] = json!([converted[0], converted[1], converted[2]]);
-        }
+        sources.push(&p.material);
         let mut attrs = json!({"POSITION":pos,"NORMAL":nor,"TEXCOORD_0":uv});
+        if let Some(light) = crate::native_lips::cavity_light(p) {
+            let index = accessor(
+                &mut acc, &mut views, &mut bin, bytes(&light), 5121, "VEC4", light.len(), None,
+            );
+            acc[index]["normalized"] = json!(true);
+            attrs["COLOR_0"] = json!(index);
+        }
         let skinned = rig.is_some() && p.name != "Bicycle";
         if let Some(rig) = rig.filter(|_| skinned) {
             let (j, w) = rig.skin_part(p);
@@ -288,8 +305,72 @@ fn glb(c: &NativeCharacter, r: &AraRecipe, root: &Path) -> Result<Vec<u8>, Strin
             attrs["WEIGHTS_0"] = json!(wa);
         }
         let mut prim = json!({"attributes":attrs,"indices":ind,"material":mi});
+        if skinned && c.recipe.params["studioFace"] == true && face_shapes {
+            let mut targets = vec![];
+            let mut names = vec![];
+            let face = crate::native_face::targets(c, p)
+                .into_iter()
+                .map(|(i, d)| (crate::native_face::CHANNELS[i], d));
+            let hair = crate::native_sway::targets(p)
+                .into_iter()
+                .map(|(i, d)| (crate::native_sway::CHANNELS[i], d));
+            for (channel, offsets) in face.chain(hair) {
+                let mut min = [f32::INFINITY; 3];
+                let mut max = [f32::NEG_INFINITY; 3];
+                for point in &offsets {
+                    for axis in 0..3 {
+                        min[axis] = min[axis].min(point[axis]);
+                        max[axis] = max[axis].max(point[axis]);
+                    }
+                }
+                let a = accessor(
+                    &mut acc,
+                    &mut views,
+                    &mut bin,
+                    bytes(&offsets),
+                    5126,
+                    "VEC3",
+                    offsets.len(),
+                    Some((min, max)),
+                );
+                // Recompute the endpoint normals with the same seam handling
+                // as Studio. Otherwise a closed lid retains its open-eye shading.
+                let moved = p
+                    .positions
+                    .iter()
+                    .zip(&offsets)
+                    .map(|(&pos, &d)| (Vec3::from(pos) + Vec3::from(d)).to_array())
+                    .collect::<Vec<_>>();
+                let normal_delta = groups.evaluate(&p.indices, &moved)
+                    .into_iter()
+                    .zip(&n)
+                    .map(|(end, &start)| (Vec3::from(end) - Vec3::from(start)).to_array())
+                    .collect::<Vec<_>>();
+                let normal = accessor(
+                    &mut acc,
+                    &mut views,
+                    &mut bin,
+                    bytes(&normal_delta),
+                    5126,
+                    "VEC3",
+                    normal_delta.len(),
+                    None,
+                );
+                targets.push(json!({"POSITION":a,"NORMAL":normal}));
+                names.push(channel);
+            }
+            let mut mesh = json!({"name":p.name,"primitives":[prim]});
+            if !names.is_empty() {
+                mesh["primitives"][0]["targets"] = json!(targets);
+                mesh["weights"] = json!(vec![0.; names.len()]);
+                mesh["extras"] = json!({"targetNames":names});
+            }
+            meshes.push(mesh);
+            skinned_meshes.push(skinned);
+            continue;
+        }
         if skinned
-            && r.params["faceShapes"] == true
+            && face_shapes
             && !c.face_deltas.is_empty()
             && c.face_deltas.len() == c.face_names.len()
         {
@@ -320,7 +401,13 @@ fn glb(c: &NativeCharacter, r: &AraRecipe, root: &Path) -> Result<Vec<u8>, Strin
             }
             prim["targets"] = json!(targets);
         }
-        meshes.push(json!({"name":p.name,"primitives":[prim],"weights":vec![0.;c.face_names.len()],"extras":{"targetNames":c.face_names}}));
+        let morphing = prim.get("targets").is_some();
+        let mut mesh = json!({"name":p.name,"primitives":[prim]});
+        if morphing {
+            mesh["weights"] = json!(vec![0.; c.face_names.len()]);
+            mesh["extras"] = json!({"targetNames":c.face_names});
+        }
+        meshes.push(mesh);
         skinned_meshes.push(skinned);
     }
     let mut nodes: Vec<Value> = meshes
@@ -379,9 +466,20 @@ fn glb(c: &NativeCharacter, r: &AraRecipe, root: &Path) -> Result<Vec<u8>, Strin
                     .clip_duration(id)
                     .ok_or_else(|| format!("unknown clip {id}"))?;
                 let steps = (dur * 30.).ceil().max(1.) as usize + 1;
-                let times: Vec<f32> = (0..steps)
+                let mut times: Vec<f32> = (0..steps)
                     .map(|i| dur * i as f32 / (steps - 1) as f32)
                     .collect();
+                let (mut frames, mut shifts): (Vec<_>, Vec<_>) =
+                    times.iter().map(|&t| rig.pose_for_export(id, t)).unzip();
+                rig.refine_stance_keys(id, &mut times, &mut frames);
+                // Refinement can insert contact keys between original samples.
+                if times.len() != shifts.len() {
+                    if shifts.iter().all(|&shift| shift == Vec3::ZERO) {
+                        shifts.resize(times.len(), Vec3::ZERO);
+                    } else {
+                        shifts = times.iter().map(|&t| rig.pose_for_export(id, t).1).collect();
+                    }
+                }
                 let ta = accessor(
                     &mut acc,
                     &mut views,
@@ -393,33 +491,27 @@ fn glb(c: &NativeCharacter, r: &AraRecipe, root: &Path) -> Result<Vec<u8>, Strin
                     None,
                 );
                 let mut secondary = crate::native_breast::BreastMotion::default();
-                let frames: Vec<_> = times
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &t)| {
-                        let mut skin = rig.pose_clamped(id, t);
-                        let dt = if i == 0 {
-                            1.0 / 120.0
-                        } else {
-                            t - times[i - 1]
-                        };
-                        secondary.apply(
-                            rig,
-                            &mut skin,
-                            Vec3::ZERO,
-                            dt,
-                            &r.breasts,
-                            r.params["gender"].as_f64().unwrap_or(1.) as f32,
-                        );
-                        skin
-                    })
-                    .collect();
+                for (i, skin) in frames.iter_mut().enumerate() {
+                    let dt = if i == 0 {
+                        1.0 / 120.0
+                    } else {
+                        times[i] - times[i - 1]
+                    };
+                    secondary.apply(
+                        rig,
+                        skin,
+                        Vec3::ZERO,
+                        dt,
+                        &r.breasts,
+                        r.params["gender"].as_f64().unwrap_or(1.) as f32,
+                    );
+                }
                 let mut samplers = vec![];
                 let mut channels = vec![];
                 for bi in 0..rig.bones.len() {
                     let mut rots = Vec::new();
                     let mut translations = Vec::new();
-                    for skin in &frames {
+                    for (skin, shift) in frames.iter().zip(&shifts) {
                         let world = skin[bi] * rig.bind_world_matrices()[bi];
                         let local = rig.bones[bi]
                             .parent
@@ -430,8 +522,8 @@ fn glb(c: &NativeCharacter, r: &AraRecipe, root: &Path) -> Result<Vec<u8>, Strin
                         if !r.export.root_motion && rig.bones[bi].parent.is_none() {
                             // In-place clips still need pelvis bob and jumps.
                             // Only horizontal controller travel is removed.
-                            translation.x = rig.bones[bi].head.x;
-                            translation.z = rig.bones[bi].head.z;
+                            translation.x = rig.bones[bi].head.x + shift.x;
+                            translation.z = rig.bones[bi].head.z + shift.z;
                         }
                         translations.push(translation.to_array());
                     }
@@ -591,6 +683,7 @@ mod tests {
             rig: None,
             face_names: vec![],
             face_deltas: vec![],
+            lash_blink: vec![],
             recipe: recipe.clone(),
         };
         let nonce = SystemTime::now()
@@ -634,6 +727,7 @@ mod tests {
             rig: None,
             face_names: vec![],
             face_deltas: vec![],
+            lash_blink: vec![],
             recipe: recipe.clone(),
         };
         let nonce = SystemTime::now()
