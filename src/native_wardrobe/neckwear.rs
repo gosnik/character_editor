@@ -71,6 +71,7 @@ struct Bib {
     unit: f32,
     z: [[f32; W]; H],
     low: bool,
+    open_blouse: bool,
     pendant_knot: Option<f32>,
     junior_scarf: bool,
 }
@@ -151,6 +152,7 @@ impl Bib {
             // Reserve clearance there without raising the central stone.
             let drape = ((-knot - 0.30) / 0.55).clamp(0., 1.);
             0.057 * shoulder - 0.103 + 0.19 * drape * shoulder.powi(2)
+                + if self.open_blouse { 0.075 } else { 0. }
         } else {
             0.137 * shoulder
         };
@@ -224,10 +226,11 @@ impl Bib {
     ) {
         let local = |p: Vec3| (p - self.center) / self.unit;
         let (width, back, seat) = self.nape(body);
+        let seat = if self.open_blouse { seat + 0.09 } else { seat };
         // A raised hand passes close to the chain beside the nape in Look Around.
         let margin = if self.junior_scarf { 0.28 } else if self.pendant_knot.is_some() { 0.23 } else { 0.19 };
         let width = width + margin;
-        let rear = back - 0.21;
+        let rear = back - if self.open_blouse { 0.31 } else { 0.21 };
         let middle = 0.5 * (rear + 0.94);
         let pos = |t: f32| {
             let side = t.signum();
@@ -414,6 +417,7 @@ pub(crate) fn build<'a>(
         unit,
         z: [[0.; W]; H],
         junior_scarf: id == "neck_farm" && crate::native_growth::active_profile(recipe) == Some("junior"),
+        open_blouse: false,
         pendant_knot: (id == PENDANT).then(|| match style["length"].as_str() {
             Some("short") => -0.30,
             Some("long") => -1.34,
@@ -423,6 +427,7 @@ pub(crate) fn build<'a>(
     };
     bib.drape(body);
     for p in parts {
+        bib.open_blouse |= id == PENDANT && p.material["openNeckline"] == true;
         bib.drape(p);
     }
     bib.smooth();

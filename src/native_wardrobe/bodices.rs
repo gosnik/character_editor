@@ -62,9 +62,6 @@ pub(super) fn fit_openings(
     let Some(id) = part.name.strip_suffix("_0") else {
         return;
     };
-    if !super::is_bodice(id) {
-        return;
-    }
     let mut first = std::collections::HashMap::new();
     let mut edge = vec![0.0_f32; part.positions.len()];
     let mut turned = vec![false; part.positions.len()];
@@ -112,8 +109,18 @@ pub(super) fn fit_openings(
     let wide_strap = matches!(id, "lilac_blouse" | "mod_blouse");
     let mod_shell = id == "mod_blouse";
     // Finish the visible neck and wrist returns of the quilted shirt.
-    if id.ends_with("_puffer_vest") || id == "promenade_blouse" {
+    if id.ends_with("_puffer_vest") || matches!(id, "promenade_blouse" | "gallery_blouse") {
         round_openings(part, &turned, neutral, normals);
+    }
+    if part.name == "gallery_blouse_0" {
+        // Set the yoke against the shoulder. A loose ridge here folds
+        // back into the neck when the throwing arm comes overhead.
+        for (p, r) in part.positions.iter_mut().zip(&part.refs) {
+            let [x, y, z] = neutral[r[0] as usize];
+            let falloff = ((x.abs() - 0.98) / 0.29).powi(2)
+                + ((z + 0.06) / 0.25).powi(2);
+            p[1] -= 0.027 * ((y - 5.25) / 0.40).clamp(0., 1.) * (1. - falloff).max(0.);
+        }
     }
     if sleeveless {
         round_openings(part, &turned, neutral, normals);
@@ -144,6 +151,7 @@ pub(super) enum Opening {
     Scoop,
     High,
     Revere,
+    Gallery,
 }
 
 // Keep the source quad winding and its body references together when
@@ -170,9 +178,10 @@ pub(super) fn cut_opening(
             .map(|&v| Vec3::from(neutral[v as usize]))
             .sum::<Vec3>()
             * 0.25;
-        if matches!(opening, Opening::Revere) {
+        if matches!(opening, Opening::Revere | Opening::Gallery) {
             // Cut the V and leave the original rolled sleeves intact.
-            if centre.z > 0.48 && centre.x.abs() < (centre.y - 4.71) * 0.52 {
+            let point = if matches!(opening, Opening::Gallery) { 4.63 } else { 4.71 };
+            if centre.z > 0.48 && centre.x.abs() < (centre.y - point) * 0.52 {
                 continue;
             }
         } else {
@@ -265,7 +274,7 @@ fn round_openings(part: &mut NativePart, turned: &[bool], neutral: &[[f32; 3]], 
     // Relax its exposed upper rim more than the folded underarm seam.
     let open_front = matches!(
         part.name.as_str(),
-        "deco_blouse_0" | "mod_blouse_0" | "promenade_blouse_0"
+        "deco_blouse_0" | "mod_blouse_0" | "promenade_blouse_0" | "gallery_blouse_0"
     );
     for step in 0..if open_front { 6 } else { 2 } {
         points.copy_from_slice(&part.positions);
@@ -385,11 +394,11 @@ pub(super) fn lapels(
     pattern: &[[f32; 3]],
     source: &Template,
     params: &Value,
-    camp: Option<&str>,
+    id: &str,
 ) {
     use bevy::prelude::Vec2;
-    let id = camp.unwrap_or("promenade_blouse");
-    let suffix = if camp.is_some() { "_1" } else { "_2" };
+    let camp = !matches!(id, "promenade_blouse" | "gallery_blouse");
+    let suffix = if camp { "_1" } else { "_2" };
     let Some(collar) = parts.iter().position(|p| p.name.strip_suffix(suffix) == Some(id)) else {
         return;
     };
@@ -430,7 +439,7 @@ pub(super) fn lapels(
     // Cut the two leaves on the bias, keeping the shirt print and dye.
     let tile = top.material["pattern"].as_str()
         .and_then(crate::native_texture::print_pitch).unwrap_or(3.);
-    let stations = if camp.is_some() {
+    let stations = if camp {
         // A broad, tapered leaf with a free point below the neck band.
         [
             (4.98, 0.65, 0.69),
@@ -440,6 +449,18 @@ pub(super) fn lapels(
             (5.51, 0.17, 0.83),
             (5.66, 0.305, 0.77),
             (5.81, 0.405, 0.56),
+        ]
+    } else if id == "gallery_blouse" {
+        // The pendant sits between the revers. Leave a V down to the
+        // first fastened button and flare the free points outwards.
+        [
+            (4.57, 0.015, 0.065),
+            (4.68, 0.21, 0.45),
+            (4.98, 0.37, 1.14),
+            (5.12, 0.45, 0.90),
+            (5.29, 0.53, 1.16),
+            (5.54, 0.57, 0.95),
+            (5.70, 0.62, 0.76),
         ]
     } else {
         [
@@ -490,7 +511,7 @@ pub(super) fn lapels(
                 let roll = 0.12 * (1. - w).powi(2) + 0.05 * (w * std::f32::consts::PI).sin();
                 // Turn up the upper edge to meet the standing collar.
                 let rise = ((y - 5.10) / 0.55).clamp(0., 1.).powi(2);
-                if camp.is_some() {
+                if camp {
                     // Fold over the padded yoke and return to the shirt at the neck.
                     // Raise the fold across the sloped shoulder. A depth
                     // offset alone pushes the upper edge back into the yoke.
@@ -502,6 +523,10 @@ pub(super) fn lapels(
                     let depth = pad + fullness * roll + 0.025 * rise;
                     point.y += (0.31 - 0.275 * seam) * (station / 2.25).min(1.);
                     point.z += depth + (0.04 - depth) * seam;
+                } else if id == "gallery_blouse" {
+                    // Fold a pointed two-piece collar over the open placket.
+                    point.y += 0.15 * rise;
+                    point.z += 0.095 + 0.10 * w + fullness * roll + 0.205 * rise;
                 } else {
                     point.y += 0.12 * rise;
                     point.z += 0.055 + fullness * roll + 0.105 * rise;
@@ -510,7 +535,7 @@ pub(super) fn lapels(
                     point.to_array(),
                     ids.map(|i| top.refs[i][0]),
                     weights,
-                    if camp.is_some() {
+                    if camp {
                         let scale = std::f32::consts::FRAC_1_SQRT_2 / tile;
                         [(xy.x.abs() + y) * scale, (xy.x.abs() - y) * scale]
                     } else {
@@ -521,7 +546,15 @@ pub(super) fn lapels(
         }
     }
     let part = &mut parts[collar];
-    if camp.is_some() {
+    if id == "gallery_blouse" {
+        // Match the chain’s chest anchor so the outer shoulder cannot
+        // pull a pointed lapel through the pendant during a head turn.
+        part.rigid_joint = Some("Spine2".into());
+        if let Some(color) = part.material["color"].as_str() {
+            part.material["color"] = json!(crate::ara::multiply_colors(color, "#d3c1cc"));
+        }
+    }
+    if camp || id == "gallery_blouse" {
         // Replace the imported open-neck collar on an exposed fitted shirt.
         // The work coat keeps its own narrower insert inside the lapels.
         part.indices.clear();

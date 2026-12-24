@@ -224,6 +224,8 @@ fn garment_style_field(id: &str, field: &str) -> bool {
     matches!(field, "color" | "color2" | "pattern" | "trimColor")
         || (matches!(field, "shirtCut" | "shirtPattern" | "shirtAccent")
             && crate::native_wardrobe::trades::design(id).is_some_and(|c| c.interchangeable()))
+        || (field == "neckline" && id == "gallery_blouse")
+        || (field == "sockColor" && id == "loafers")
         || (field == "coatCut" && id == "guild_coat")
         || (field == "sleeves" && crate::native_wardrobe::adjustable_sleeves(id))
         || (id == crate::native_wardrobe::neckwear::PENDANT && field == "length")
@@ -283,13 +285,20 @@ fn strict_against_catalog(recipe: &AraRecipe, schema: &Value) -> Result<(), Stri
         {
             return Err(format!("invalid pendant length: {id}.length"));
         }
+        if let Some(value) = style.get("neckline")
+            && !matches!(value.as_str(), Some("classic" | "open"))
+        {
+            return Err(format!("invalid neckline: {id}.neckline"));
+        }
         if let Some(value) = style.get("coatCut")
             && !matches!(value.as_str(), Some("classic" | "vest" | "strap"))
         {
             return Err(format!("invalid coat cut: {id}.coatCut"));
         }
         if let Some(value) = style.get("sleeves") {
-            if !matches!(value.as_str(), Some("full" | "pushed")) {
+            if !matches!(value.as_str(), Some("full" | "pushed"))
+                && !(value == "short" && crate::native_wardrobe::short_sleeve_option(id))
+            {
                 return Err(format!("invalid sleeve length: {id}.sleeves"));
             }
         }
@@ -298,7 +307,7 @@ fn strict_against_catalog(recipe: &AraRecipe, schema: &Value) -> Result<(), Stri
                 return Err(format!("invalid garment finish: {id}.finish"));
             }
         }
-        for color in ["color", "color2", "trimColor", "lensColor", "shirtAccent"] {
+        for color in ["color", "color2", "trimColor", "lensColor", "shirtAccent", "sockColor"] {
             if let Some(value) = style.get(color) {
                 if !value.as_str().is_some_and(valid_color) {
                     return Err(format!("invalid garment style color: {id}.{color}"));

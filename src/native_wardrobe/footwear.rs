@@ -2,6 +2,7 @@
 //! can otherwise move in different directions at a toe or ankle joint.
 use super::*;
 pub(super) mod boots;
+pub(super) mod socks;
 pub mod period;
 pub(crate) mod reduced;
 
@@ -59,6 +60,7 @@ fn fit_closed(parts: &mut [NativePart], original: &[Vec<[f32; 3]>]) {
     let Some(id) = parts.first().and_then(|p| p.name.strip_suffix("_0")) else {
         return;
     };
+    let loafer = id == "loafers";
     let last = period::block(id);
     let (rear, width, instep) = match last {
         "loafers" | "oxfords" => (0.30, 0.27, 0.16),
@@ -88,6 +90,18 @@ fn fit_closed(parts: &mut [NativePart], original: &[Vec<[f32; 3]>]) {
             p[0] += (x - x.signum() * center) * width * (1. - 0.65 * forefoot);
             p[2] -= rear * heel;
             p[1] += instep * upper * (1. - forefoot);
+            if loafer {
+                // Round the pointed last into a shorter, domed moccasin toe.
+                // Work in block coordinates so the welt and apron stitching
+                // follow the leather on both feet, independent of body size.
+                let tip = smooth((z - 1.48) / 0.61);
+                let crown = smooth((z - 0.99) / 0.64) * (1. - tip);
+                let across = x.abs() - center;
+                p[2] -= 0.22 * tip;
+                p[0] += x.signum() * across * 0.18 * tip;
+                p[1] += 0.13 * crown * smooth((y + 8.19) / 0.35)
+                    + 0.065 * tip * smooth((-8.14 - y) / 0.21);
+            }
         }
     }
 }

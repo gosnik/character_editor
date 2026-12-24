@@ -1658,6 +1658,11 @@ impl NativeCharacter {
                 });
             let collider = crate::native_hair::HairCollider::new(&full_body, clothing)?;
             for part in parts.iter_mut().filter(|part| needs_fit(part)) {
+                if part.name == "custom:h002-c1-hair" {
+                    if let Some(head) = crate::native_wardrobe::joint(&lib.base.meta, &coords, "head____head") {
+                        collider.drape_waves(part, head.y);
+                    }
+                }
                 let fit = collider.fit(part, braid_front)?;
                 hair_fit.corrected_vertices += fit.corrected_vertices;
                 hair_fit.max_displacement = hair_fit.max_displacement.max(fit.max_displacement);
@@ -1691,6 +1696,12 @@ impl NativeCharacter {
         // already clear the brow. Sweeping those tips would split the fringe.
         if matches!(s(p, "studioHair"), "curtains" | "scout" | "bob" | "waves" | "mane") && cartoon_amount(recipe) > 0. {
             crate::native_hair::sweep_parted_locks(&mut parts, s(p, "studioHair"));
+        }
+        if cartoon_amount(recipe) >= 0.5
+            && (matches!(s(p, "hair"), "braid01" | "long01" | "short02" | "short03" | "short04")
+                || matches!(s(p, "studioHair"), "feather" | "pixie" | "ringlets" | "spirals" | "straight"))
+        {
+            crate::native_hair::clear_brows(&mut parts);
         }
         let hats = crate::native_wardrobe::millinery::build(
             &coords, &body, p,
@@ -1790,7 +1801,7 @@ impl NativeCharacter {
                 let tails = crate::native_wardrobe::outerwear::has_tails(id);
                 let exposed_forearm = tails || matches!(id, "cropped_denim" | "safari_jacket");
                 rig.fit_sleeves(tails, open_front || exposed_forearm);
-                if crate::native_wardrobe::outerwear::long_sleeves(id) {
+                if crate::native_wardrobe::inset_sleeves(p, id) {
                     if crate::native_wardrobe::pushed_sleeves(p, id) {
                         rig.fit_pushed_cuffs(p["weight"].as_f64().unwrap_or(0.5) as f32);
                     }
@@ -1801,6 +1812,10 @@ impl NativeCharacter {
                 // sleeve only needs to ease the deepest bend of a wave.
                 let mut shirt_clearance = 0.;
                 if let Some(short) = parts.iter().find_map(|part| match part.name.as_str() {
+                    "gallery_blouse_1" => {
+                        shirt_clearance = 0.185;
+                        Some(true)
+                    }
                     "jive_blouse_1" | "promenade_blouse_1" | "orchard_blouse_0" => Some(true),
                     "cameo_blouse_0" | "regent_blouse_0" => Some(false),
                     "matinee_blouse_0" | "sundial_blouse_1" => Some(true),
@@ -1903,6 +1918,13 @@ impl NativeCharacter {
                 rig.set_stride_clearance(0.045, true);
                 coat_clearance = (coat_clearance - 0.045).max(0.);
             }
+            // The upper torso sculpt draws the shoulder pivots inward but
+            // leaves the cardigan hem at hip width. Restore swing clearance.
+            if parts.iter().any(|part| part.name == "open_cardigan_0") {
+                let narrow = (-p["modifiers"]["torso/torso-scale-horiz"].as_f64().unwrap_or(0.) as f32)
+                    .clamp(0., 1.);
+                coat_clearance += 0.105 * narrow;
+            }
             rig.set_arm_spread(rig.arm_spread() + coat_clearance);
             if crate::native_wardrobe::gloves::selected(p).is_some() {
                 rig.fit_gloved_stride();
@@ -1928,6 +1950,16 @@ impl NativeCharacter {
                 let jacket = parts.iter().find(|part| part.name.strip_suffix("_0")
                     .is_some_and(|id| crate::native_tailoring::JACKETS.contains(&id)));
                 rig.fit_pullover(top, jacket);
+            }
+            // The rolled edge can catch the forearm during the deep
+            // hand-to-temple gesture. Use the actual fitted chest depth.
+            if let Some(blouse) = parts.iter().find(|part| part.name == "gallery_blouse_0"
+                && part.material["openNeckline"] == true)
+            {
+                rig.fit_pullover(blouse, None);
+                if parts.iter().any(|part| part.name == "fine_pendant_0") {
+                    rig.fit_high_collar();
+                }
             }
             rig.bind_suit_panels(&parts);
             parts = parts

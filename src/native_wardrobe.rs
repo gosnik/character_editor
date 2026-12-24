@@ -24,7 +24,18 @@ static SCHEMA: std::sync::LazyLock<Value> = std::sync::LazyLock::new(crate::ara:
 
 /// Coats whose lower sleeves have a separate, fitted wrist opening.
 pub fn adjustable_sleeves(id: &str) -> bool {
-    outerwear::long_sleeves(id)
+    outerwear::long_sleeves(id) || short_sleeve_option(id)
+}
+
+/// These cuts originally ended at the upper arm. A missing sleeve setting
+/// must keep that silhouette when an existing outfit is reconstructed.
+pub fn short_sleeve_option(id: &str) -> bool {
+    matches!(id, "open_cardigan" | "linen_overshirt")
+}
+
+pub(crate) fn inset_sleeves(params: &Value, id: &str) -> bool {
+    outerwear::long_sleeves(id) || (short_sleeve_option(id)
+        && matches!(params["garmentStyles"][id]["sleeves"].as_str(), Some("pushed" | "full")))
 }
 
 pub(crate) fn pushed_sleeves(params: &Value, id: &str) -> bool {
@@ -193,6 +204,8 @@ struct Bake {
     high_neck: OnceLock<Result<bodices::Pattern, String>>,
     #[serde(skip)]
     promenade: OnceLock<Result<bodices::Pattern, String>>,
+    #[serde(skip)]
+    gallery: OnceLock<Result<bodices::Pattern, String>>,
     #[serde(skip)]
     buttoned: OnceLock<Result<Vec<u32>, String>>,
     parts: std::collections::BTreeMap<String, Vec<Template>>,
@@ -679,7 +692,7 @@ fn separate_layers(
                 .name
                 .strip_suffix("_0")
                 .is_some_and(|id| outerwear::fastened(id) || outerwear::open(id));
-            let inset = part.name.strip_suffix("_1").is_some_and(outerwear::long_sleeves);
+            let inset = part.name.strip_suffix("_1").is_some_and(adjustable_sleeves);
             // The long coat spans the shirt placket and its raised trim.
             // Leave another 5 mm over the fitted insert during arm swings.
             let gap = if tucked_shirt && part.name.strip_suffix("_0").is_some_and(outerwear::has_tails) {
@@ -978,7 +991,8 @@ pub fn build_wardrobe_with_deformation(
     }
     let fitted_hat = params["hat"].as_str().is_some_and(millinery::supported);
     let frame = eyewear::selected(params);
-    let has_neckwear = neckwear::selected(params).is_some();
+    let neck = neckwear::selected(params);
+    let has_neckwear = neck.is_some();
     chosen.extend(
         strings(params, "accessories")
             .filter(|id| !fitted_hat || !millinery::conflicts(id))
@@ -1137,9 +1151,12 @@ pub fn build_wardrobe_with_deformation(
         } else if long_coat && !short_shirt(&id) {
             knits::cut(&bake, &id, true)
         } else {
-            outerwear::cut(&bake, &id)
+            outerwear::cut(&bake, &id, inset_sleeves(params, &id))
         };
-        let lapels = exposed && !has_neckwear && id == "promenade_blouse";
+        let gallery = id == "gallery_blouse"
+            && effective["garmentStyles"][&id]["neckline"] == "open"
+            && matches!(neck, None | Some(neckwear::PENDANT));
+        let lapels = exposed && (gallery || (!has_neckwear && id == "promenade_blouse"));
         let recut = lapels || (exposed && is_bodice(&id) && knits::block(&id) == "tank_top");
         if let Some(mut parts) = templates {
             if dress_yoke == Some(id.as_str()) {
@@ -1160,7 +1177,11 @@ pub fn build_wardrobe_with_deformation(
                 // The Mod collar needs cloth across the upper chest. Cut
                 // its armholes from the closed shirt and cache its own mask.
                 let high = id == "mod_blouse";
-                let (cache, opening) = if lapels {
+                // The Gallery waist differs from the Promenade pattern.
+                // Do not let the first cut loaded determine the other's fit.
+                let (cache, opening) = if gallery {
+                    (&bake.gallery, bodices::Opening::Gallery)
+                } else if lapels {
                     (&bake.promenade, bodices::Opening::Revere)
                 } else if high {
                     (&bake.high_neck, bodices::Opening::High)
@@ -1277,7 +1298,7 @@ pub fn build_wardrobe_with_deformation(
                     transform.as_ref(),
                 )
             }));
-            if outerwear::long_sleeves(&id) {
+            if inset_sleeves(params, &id) {
                 knits::compact(&mut out.parts[start + 1]);
                 // Only inherit the long shirt mask on the arm, never on
                 // the split front or at the neckline.
@@ -1314,7 +1335,7 @@ pub fn build_wardrobe_with_deformation(
                     // Narrow armholes need room to move when the upper arm
                     // rotates away from the torso. Leave room under jackets.
                     let ease = if (is_bodice(&id) && exposed)
-                        || outerwear::long_sleeves(&id)
+                        || inset_sleeves(params, &id)
                         || (id == "tank_top" && festival)
                     {
                         9.0
@@ -1426,8 +1447,30 @@ pub fn build_wardrobe_with_deformation(
     }
     if exposed {
         for part in &mut out.parts {
-            bodices::fit_openings(part, coords, &current_normals, &neutral);
+            if part.name.strip_suffix("_0").is_some_and(is_bodice)
+                || (part.name == "gallery_blouse_0" && fitted_pattern.is_some())
+            {
+                bodices::fit_openings(part, coords, &current_normals, &neutral);
+            }
             knits::ease_returns(part, &neutral, &current_normals);
+            if part.name == "gallery_blouse_0"
+                && let Some((_, pattern)) = &fitted_pattern
+            {
+                // Span the front between the placket and side seams. The
+                // collar and tailoring are projected onto this surface next.
+                part.material["openNeckline"] = json!(true);
+                knits::drape_pullover(part, pattern);
+            }
+            if part.name == "gallery_blouse_1" && fitted_pattern.is_some() {
+                // The turn-up consists of six rings per sleeve. Draw each
+                // towards its own centre to keep the fold close to the arm.
+                for ring in part.positions.chunks_exact_mut(20) {
+                    let center = ring.iter().map(|&p| Vec3::from(p)).sum::<Vec3>() / 20.;
+                    for p in ring {
+                        *p = Vec3::from(*p).lerp(center, 0.12).to_array();
+                    }
+                }
+            }
             if let Some(id) = part.name.strip_suffix("_0").filter(|id| pullover_trim(id).is_some()) {
                 let pattern = &bake.parts[knits::block(id)][0].positions;
                 knits::drape_pullover(part, pattern);
@@ -1558,14 +1601,11 @@ pub fn build_wardrobe_with_deformation(
                 .collect();
         }
     }
-    let opened = overshirts::fit(
-        &mut out.parts,
-        &bake,
-        s(params, "restPose").is_some_and(|pose| pose.eq_ignore_ascii_case("T")),
-        pushed,
-    )?;
-    if let Some((_, pattern)) = fitted_pattern.as_ref().filter(|(id, _)| id == "promenade_blouse") {
-        bodices::lapels(&mut out.parts, pattern, &bake.parts["prison_top"][0], params, None);
+    let opened = overshirts::fit(&mut out.parts, &bake, params, pushed)?;
+    if let Some((id, pattern)) = fitted_pattern.as_ref()
+        .filter(|(id, _)| matches!(id.as_str(), "promenade_blouse" | "gallery_blouse"))
+    {
+        bodices::lapels(&mut out.parts, pattern, &bake.parts["prison_top"][0], params, id);
     }
     if exposed && !has_neckwear
         && let Some(id) = out.parts.iter().find_map(|part| {
@@ -1574,7 +1614,7 @@ pub fn build_wardrobe_with_deformation(
         })
     {
         let source = &bake.parts["uniform_shirt"][0];
-        bodices::lapels(&mut out.parts, &source.positions, source, params, Some(id));
+        bodices::lapels(&mut out.parts, &source.positions, source, params, id);
     }
     if turned_collar {
         overshirts::camp_collar(&mut out.parts, params);
@@ -1644,9 +1684,10 @@ pub fn build_wardrobe_with_deformation(
             }
         }
     }
+    let loafers = out.parts.iter().any(|part| part.name == "loafers_0");
     for part in &mut out.parts {
         if let Some(length) = part.name.strip_suffix("_0").and_then(|id| ankle(id).or_else(|| separates::turned_length(id))) {
-            separates::turn_cuffs(part, &bake.parts["trousers"][0].positions, length)?;
+            separates::turn_cuffs(part, &bake.parts["trousers"][0].positions, length, loafers)?;
         }
     }
     let hems: Vec<_> = out
@@ -1679,11 +1720,19 @@ pub fn build_wardrobe_with_deformation(
         out.parts.extend(shafts);
     }
     let shoe_trim = footwear::period::finish(&mut out.parts, &effective);
+    if loafers && let Some(color) = effective["garmentStyles"]["loafers"]["sockColor"].as_str() {
+        out.parts.push(footwear::socks::fit(
+            &neutral, coords, faces, &current_normals, &mut hidden, color,
+        ));
+    }
     if let Some(hood) = out.parts.iter().find_map(hoods::fold) {
         out.parts.push(hood);
     }
-    if let Some(id) = gloves::selected(params) {
+    let gloves = gloves::selected(params);
+    if gloves.is_some() || (exposed && out.parts.iter().any(|p| p.name == "gallery_blouse_0")) {
         gloves::seat_watches(&mut out.parts, &bake, &lib.base.meta, &neutral, faces, coords, params)?;
+    }
+    if let Some(id) = gloves {
         out.parts.extend(gloves::build(&bake, &lib.base.meta, coords, &current_normals, params, id)?);
         hidden.extend(bake.hidden_faces.get("gloves").ok_or("missing glove mask")?.iter().copied());
     }
@@ -1760,7 +1809,11 @@ pub fn build_wardrobe_with_deformation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ara::AraRecipe, native_morph::apply_targets};
+    use crate::{
+        ara::AraRecipe,
+        native_character::NativeCharacter,
+        native_morph::apply_targets,
+    };
 
     #[test]
     fn wardrobe_ids_resolve_to_one_design() {
@@ -1827,6 +1880,110 @@ mod tests {
                 reference[0]
             );
         }
+    }
+
+    #[test]
+    fn gallery_neckline_transitions_keep_accessories_and_pattern_caches_isolated() {
+        let lib =
+            NativeLibrary::load(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/native")).unwrap();
+        let mut recipe = AraRecipe::default();
+        for key in ["outfit", "bottom", "jacket", "shoes", "hat", "carry", "weapon"] {
+            recipe.params[key] = json!("none");
+        }
+        recipe.params["top"] = json!("gallery_blouse");
+
+        let build = |recipe: &AraRecipe| {
+            let character = NativeCharacter::build(&lib, recipe).unwrap();
+            for part in &character.parts {
+                assert!(
+                    !part.positions.is_empty(),
+                    "{} must retain mesh positions",
+                    part.name
+                );
+                assert!(
+                    !part.indices.is_empty() && part.indices.len() % 3 == 0,
+                    "{} must retain complete triangles",
+                    part.name
+                );
+                assert_eq!(part.uvs.len(), part.positions.len(), "{} has mismatched UVs", part.name);
+                assert!(
+                    part.refs.is_empty() || part.refs.len() == part.positions.len(),
+                    "{} has mismatched references",
+                    part.name
+                );
+                assert!(
+                    part.ref_weights.is_empty() || part.ref_weights.len() == part.positions.len(),
+                    "{} has mismatched weights",
+                    part.name
+                );
+                assert!(
+                    part.positions.iter().flatten().all(|coordinate| coordinate.is_finite()),
+                    "{} contains a non-finite position",
+                    part.name
+                );
+                assert!(
+                    part.indices.iter().all(|&index| (index as usize) < part.positions.len()),
+                    "{} contains an out-of-range index",
+                    part.name
+                );
+            }
+            character
+        };
+        let has = |character: &NativeCharacter, name: &str| {
+            character.parts.iter().any(|part| part.name == name)
+        };
+        let open_gallery = |character: &NativeCharacter| {
+            character.parts.iter().any(|part| {
+                part.name == "gallery_blouse_0" && part.material["openNeckline"] == true
+            })
+        };
+
+        recipe.params["garmentStyles"]["gallery_blouse"]["neckline"] = json!("open");
+        recipe.params["accessories"] = json!(["fine_pendant", "watch"]);
+        let gallery_open = build(&recipe);
+        assert!(open_gallery(&gallery_open));
+        assert!(has(&gallery_open, "fine_pendant_0"));
+        assert!(has(&gallery_open, "watch_0"));
+
+        recipe.params["garmentStyles"]["gallery_blouse"]["neckline"] = json!("classic");
+        recipe.params["accessories"] = json!([]);
+        let gallery_classic = build(&recipe);
+        assert!(!open_gallery(&gallery_classic));
+        assert!(!has(&gallery_classic, "fine_pendant_0"));
+        assert!(!has(&gallery_classic, "watch_0"));
+
+        recipe.params["garmentStyles"]["gallery_blouse"]["neckline"] = json!("open");
+        recipe.params["accessories"] = json!(["neck_sailor", "watch"]);
+        let gallery_scarf = build(&recipe);
+        assert!(!open_gallery(&gallery_scarf));
+        assert!(has(&gallery_scarf, "neck_sailor_0"));
+        assert!(has(&gallery_scarf, "watch_0"));
+
+        recipe.params["accessories"] = json!(["fine_pendant", "watch"]);
+        recipe.params["jacket"] = json!("suit_jacket");
+        let gallery_covered = build(&recipe);
+        assert!(!open_gallery(&gallery_covered));
+        assert!(has(&gallery_covered, "fine_pendant_0"));
+        assert!(has(&gallery_covered, "watch_0"));
+
+        recipe.params["jacket"] = json!("none");
+        let gallery_reopened = build(&recipe);
+        assert!(open_gallery(&gallery_reopened));
+        assert!(has(&gallery_reopened, "fine_pendant_0"));
+        assert!(has(&gallery_reopened, "watch_0"));
+
+        recipe.params["top"] = json!("promenade_blouse");
+        recipe.params["accessories"] = json!([]);
+        let promenade = build(&recipe);
+        assert!(has(&promenade, "promenade_blouse_0"));
+        assert!(!open_gallery(&promenade));
+
+        recipe.params["top"] = json!("gallery_blouse");
+        recipe.params["accessories"] = json!(["fine_pendant", "watch"]);
+        let gallery_after_promenade = build(&recipe);
+        assert!(open_gallery(&gallery_after_promenade));
+        assert!(has(&gallery_after_promenade, "fine_pendant_0"));
+        assert!(has(&gallery_after_promenade, "watch_0"));
     }
     #[test]
     fn proxy_garment_keeps_authored_fitting_displacements() {

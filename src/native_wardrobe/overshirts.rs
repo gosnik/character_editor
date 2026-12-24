@@ -248,14 +248,11 @@ fn turnbacks(
     neutral: &mut Vec<[f32; 3]>,
     thick: bool,
     bound: bool,
+    inset: bool,
 ) -> BTreeMap<u32, u32> {
     let mut openings = BTreeMap::new();
     // A sleeve with an inset needs only a narrow seam above the elbow.
     // The bare-arm cuts retain their roomy turned edge.
-    let inset = cloth
-        .name
-        .strip_suffix("_0")
-        .is_some_and(outerwear::long_sleeves);
 
     let mut edges = BTreeMap::new();
     for t in cloth.indices.chunks_exact(3) {
@@ -356,9 +353,10 @@ fn turnbacks(
 pub(super) fn fit(
     parts: &mut [NativePart],
     bake: &Bake,
-    t_pose: bool,
+    params: &Value,
     pushed: bool,
 ) -> Result<Option<Vec<[f32; 3]>>, String> {
+    let t_pose = s(params, "restPose").is_some_and(|pose| pose.eq_ignore_ascii_case("T"));
     // Both polos use the uniform shirt block. Smooth the exposed rib under
     // the separate collar before fitting any outer layer against it.
     if let Some(polo) = parts.iter_mut().find(|p| matches!(p.name.as_str(), "court_polo_0" | "field_polo_0"))
@@ -377,8 +375,13 @@ pub(super) fn fit(
     let short = outerwear::cropped(&id);
     let camp = matches!(id.as_str(), "open_cardigan" | "engineer_coat") && parts.iter().any(|p| p.name == "camp_shirt_1");
     let crew = matches!(id.as_str(), "linen_overshirt" | "festival_denim") && parts.iter().any(|p| p.name == "crew_tee_0");
-    let over_ranch = id == "linen_overshirt" && parts.iter().any(|p| p.name == "ranch_jeans_0");
+    let raised_thigh = id == "linen_overshirt"
+        && parts.iter().any(|p| matches!(p.name.as_str(), "ranch_jeans_0" | "country_slacks_0"));
+    let fitted_seat = (id == "open_cardigan" && parts.iter().any(|p| p.name == "ranch_jeans_0"))
+        || (id == "linen_overshirt" && parts.iter().any(|p| p.name == "country_slacks_0"));
     let work = outerwear::workcoat(&id);
+    let inset = super::adjustable_sleeves(&id)
+        && parts.iter().any(|p| p.name.strip_suffix("_1") == Some(id.as_str()));
     let rows = if short { 8 } else { 16 };
     let mut yoke = parts
         .iter()
@@ -687,13 +690,40 @@ pub(super) fn fit(
         .iter()
         .map(|p| p[1])
         .fold(f32::INFINITY, f32::min);
+    // At a fuller waist the shirt rises with the pelvis while the open
+    // front hangs from the chest. Leave the fronts room to slide past
+    // the raised thigh, tapering this allowance toward the side seams.
+    let abdomen = params["modifiers"]["stomach/stomach-pregnant"].as_f64().unwrap_or(0.) as f32;
+    let ease = (abdomen * 0.85).clamp(0., 0.38);
     for p in &mut cloth.positions {
+        if ease > 0. && !short {
+            let front = ((p[2] - 0.5) / 1.15).clamp(0., 1.);
+            let lower = ((hem + 3.25 - p[1]) / 1.65).clamp(0., 1.);
+            let allowance = ease * lower * front;
+            if id == "linen_overshirt" {
+                // The rolled placket already sits forward of the shirt.
+                // Let it open sideways while the cloth above the moving
+                // thigh takes more of the depth, softening the waist fold.
+                let band = ((1.55 - p[0].abs()) / 0.85).clamp(0., 1.);
+                let hip = ((hem + 1.7 - p[1]) / 0.65).clamp(0., 1.);
+                p[0] += p[0].signum() * allowance * band * 0.72;
+                p[2] += allowance * (1. + 0.32 * hip - 0.94 * band);
+            } else {
+                p[2] += allowance;
+            }
+        }
         let flare = ((hem + 2.85 - p[1]) / 2.3).clamp(0., 1.);
         if flare > 0. {
             let outward = Vec3::new(p[0], 0., p[2] - 0.25).normalize_or_zero();
-            // Let the lower front edge skim over the raised denim thigh.
-            if over_ranch {
+            // Let the lower front edge skim over the raised trouser thigh.
+            if raised_thigh {
                 p[2] += 0.16 * outward.z.max(0.) * flare * flare;
+            }
+            // At toe-off the back of the trouser leg sweeps into the side
+            // seam. Raise the rear edge above the fold, tapering to the waist.
+            if fitted_seat {
+                let rear = (-outward.z * 2.).clamp(0., 1.);
+                p[1] += 0.18 * rear * flare * flare;
             }
             *p = (Vec3::from(*p) + outward * (if short { 0.055 } else if work { 0.24 } else { 0.12 }) * flare).to_array();
         }
@@ -734,7 +764,7 @@ pub(super) fn fit(
     }
     let sleeve_start = neutral.len();
     let bound = outerwear::bound_cuffs(&id);
-    let openings = turnbacks(cloth, &mut neutral, knit, bound);
+    let openings = turnbacks(cloth, &mut neutral, knit, bound, inset);
     if bound {
         for q in &mut neutral[..sleeve_start] {
             if q[0].abs() >= 2.12 {
@@ -742,7 +772,7 @@ pub(super) fn fit(
             }
         }
     }
-    if outerwear::long_sleeves(&id) {
+    if inset {
         let (front, rest) = parts.split_at_mut(index + 1);
         let sleeve = rest
             .iter_mut()
@@ -1102,11 +1132,26 @@ pub(super) fn camp_collar(parts: &mut [NativePart], params: &Value) {
     }
     // Drop the rear shoulder seam clear of the base of the neck when
     // the wearer tilts toward the raised elbow.
-    if let Some(shell) = parts.iter_mut().find(|p| matches!(p.name.as_str(), "open_cardigan_0" | "engineer_coat_0")) {
+    let narrow = (-params["modifiers"]["torso/torso-scale-horiz"].as_f64().unwrap_or(0.) as f32)
+        .clamp(0., 1.);
+    // Apply the same change on both sides of the sewn armhole.
+    for shell in parts.iter_mut().filter(|p| matches!(p.name.as_str(), "open_cardigan_0" | "engineer_coat_0")
+        || (narrow > 0. && matches!(p.name.as_str(), "open_cardigan_1" | "engineer_coat_1")))
+    {
         for [x, py, depth] in &mut shell.positions {
             let high = ((*py - y - 0.115) / 0.50).clamp(0., 1.);
             let rear = ((0.85 - *depth) / 0.55).clamp(0., 1.);
             *py -= 0.12 * high * rear * ((2.8 - x.abs()) / 0.5).clamp(0., 1.);
+            if narrow > 0. {
+                // Take up the front roll as the shoulder pivot moves inward.
+                // The outer yoke must clear the swinging arm as well as the
+                // collar points. Ease the rear seam down under a tilted neck.
+                let across = ((2.75 - x.abs()) / 0.8).clamp(0., 1.);
+                let chest = ((*py - y + 1.75) / 1.0).clamp(0., 1.);
+                let front = ((*depth - 0.3) / 0.5).clamp(0., 1.);
+                *depth -= 0.175 * narrow * front * chest * across;
+                *py -= 0.105 * narrow * rear * across * ((*py - y + 0.75) / 0.8).clamp(0., 1.);
+            }
         }
     }
     let collar = &mut parts[index];

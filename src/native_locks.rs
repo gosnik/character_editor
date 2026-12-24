@@ -158,7 +158,10 @@ impl Head {
         }
     }
 
-    fn cap(&self, part: &mut NativePart, style: &str, coords: &[[f32; 3]], faces: &[u32]) {
+    fn cap(
+        &self, part: &mut NativePart, style: &str, coords: &[[f32; 3]], faces: &[u32],
+        raised_arch: f32,
+    ) {
         // The hairline descends at the temples and behind the ears.
         let n = 6 * self.sides;
         let rows = 14;
@@ -174,6 +177,12 @@ impl Head {
             let inset = if exposed { 0.105 } else { 0. };
             let hairline = limit(a) + 0.18 * temple * temple
                 - (0.14 - self.front_arc - inset) * a.cos().max(0.).powi(3);
+            if raised_arch > 0. {
+                // On the coarse cap a long edge can cut across the raised
+                // outer brow even when its two endpoints clear the skin.
+                let arch = (1. - ((a.cos() - 0.57) / 0.31).powi(2)).max(0.);
+                return hairline - raised_arch * arch * arch;
+            }
             if matches!(style, "bob" | "waves" | "mane" | "bevel" | "chignon" | "braid" | "crop" | "sidebraid" | "coilbun" | "scout") {
                 // Leave space for the brow tail under the parted side locks.
                 let arch = (1. - ((a.cos() - 0.64) / 0.37).powi(2)).max(0.);
@@ -368,11 +377,20 @@ impl Head {
             let back = ((u - 0.26) / 0.28).clamp(0., 1.);
             let length = length.min(0.73 + 0.055 * phase.cos()
                 + 0.72 * back * back * (3. - 2. * back));
+            // Graduate the inner tier over the shoulder seam. The narrow
+            // cut sweeps nearer the collar at the back of the neck.
+            let sleek = (1. - self.width).max(0.) / 0.42;
+            let yoke = (1. - ((u - 0.48) / 0.22).powi(2)).max(0.);
+            let length = length - (1. - outer) * (0.16 * yoke + 0.14 * back * sleek);
             self.lock(&mut parts[1 + i % 3], 47, |t| {
                 let arc = (t * PI).min(PI / 2.);
                 let drop = (2. * t - 1.).max(0.);
                 let turn = phase + side * TAU * (1.35 * t + (2.72 + 0.33 * phase.cos()) * t * t);
-                let spread = bulk + 0.18 * (PI * drop).sin();
+                // Bring both tiers out of the part before fanning out.
+                // Keep the coils below the temple at their fitted width.
+                let bloom = ((t - 0.04) / 0.36).clamp(0., 1.);
+                let bloom = bloom * bloom * (3. - 2. * bloom);
+                let spread = bulk * bloom + 0.18 * (PI * drop).sin();
                 let coil = (0.12 + 0.052 * (phase + 7. * t).sin()) * self.width * arc.sin();
                 let mut p = outward * (arc.sin() * (1. + spread * self.width) + coil * turn.cos())
                     + across * (coil * turn.sin());
@@ -381,8 +399,16 @@ impl Head {
                 // Keep the temple open without widening the tips or crown.
                 let temple = (1. - ((t - 0.44) / 0.21).powi(2)).max(0.);
                 p.x += sn * (1. - self.width).max(0.) * 0.44 * temple * temple;
-                p.y = arc.cos() * (1.04 + self.width * (0.08 + 0.11 * outer))
+                p.y = arc.cos() * (0.89 + 0.035 * outer + 0.17 * bloom)
                     - length * drop + 0.038 * turn.sin() * arc.sin();
+                // Let the coils clear the ear before the tuck and reserve
+                // space for the hoops when the loose ends swing forward.
+                let ear = (1. - ((t - 0.61) / 0.20).powi(2)).max(0.);
+                let tips = ((t - 0.70) / 0.18).clamp(0., 1.);
+                let face = (1. - ((u - 0.14) / 0.36).powi(2)).max(0.);
+                let clearance = (0.16 + 0.21 * sleek) * ear
+                    + (0.19 + 0.19 * sleek) * tips * tips * (3. - 2. * tips);
+                p += outward * (face * clearance * (1. - 0.48 * outer));
                 if tuck {
                     // Sweep the front curls behind the ear, pivoting around
                     // the skull so each coil keeps its cross section.
@@ -408,18 +434,20 @@ impl Head {
                 let turn = 13. * t + k * 0.56;
                 let angle = if long { 0.39 - 1.76 * t } else { 0.40 + 1.06 * t + 0.22 * wave };
                 let theta = 0.74 - 0.15 * k + 1.24 * t;
-                let mut p = scalp(angle, theta) * (1. + 0.14 * self.width);
+                // Seat the roots under the lining and roll out over the brow.
+                let root = 1. - (1. - t).powi(10);
+                let mut p = scalp(angle, theta) * (0.81 + (0.19 + 0.096 * self.width) * root);
                 if long {
                     let lift = (PI * t.powf(0.68)).sin();
-                    p.y += (0.29 - 0.026 * k) * lift * (0.74 + 0.26 * self.width);
+                    p.y += (0.245 - 0.053 * k) * lift * (0.74 + 0.26 * self.width);
                     p.z += 0.065 * wave;
                     p.x -= 0.37 * wave;
                 } else {
-                    p.y += 0.115 * wave;
+                    p.y += 0.09 * wave;
                 }
                 p.x += 0.08 * wave * turn.cos();
                 p.z += 0.14 * wave * turn.sin();
-                (p, (0.16 - 0.018 * k) * (1. - 0.95 * t.powi(5)))
+                (p, (0.135 - 0.012 * k) * (1. - 0.95 * t.powi(5)))
             });
         }
     }
@@ -601,11 +629,18 @@ impl Head {
             _ => Vec3::new(0., 0.76, -0.74),
         }
         .normalize();
-        if style == "braid" {
+        if style == "braid" || style == "cameo" {
+            // Full locks and raised or dense brows need room at the
+            // first ring. Keep the lift local to the outer arch.
+            let tuck = if style == "braid" {
+                0.19
+            } else {
+                (0.22 * (self.width - 1.)).max(self.brow_lift)
+            };
             // Tuck only the gathered roots at the outer brow. Keep the
             // central hairline and the separate temple wisps in place.
             self.comb_roots(parts, target, twin, |a| {
-                0.19 * (1. - ((a.cos() - 0.70) / 0.26).powi(2)).max(0.)
+                tuck * (1. - ((a.cos() - 0.70) / 0.26).powi(2)).max(0.)
             });
         } else {
             self.comb(parts, target, twin, style == "fringe");
@@ -871,12 +906,22 @@ pub(super) fn build(coords: &[[f32; 3]], p: &Value, faces: &[u32], goggles: bool
         point(11845).y + 0.14 * (top.y - point(11845).y),
         (front.z + back.z) * 0.5,
     );
+    let height = p["modifiers"]["eyebrows/eyebrows-trans:down|up"]
+        .as_f64().unwrap_or_default().clamp(0., 0.42) as f32;
+    let mut brow_lift = height * 0.26;
+    let plush = p["studioBrowDensity"] == "plush";
+    if plush {
+        // A rounded arch adds height of its own, even at the outer tip.
+        match style {
+            "cameo" | "plaits" | "pigtails" | "chignon" | "disco" | "pony" | "rolls"
+            | "rope" | "slick" => brow_lift = 0.13 + 0.65 * brow_lift,
+            "curtains" => brow_lift *= 1.65,
+            _ => {}
+        }
+    }
     let head = Head {
         center,
-        // Only the lowest wave follows a player's raised brow. Keep the
-        // part, crown and temple coverage independent of the face slider.
-        brow_lift: p["modifiers"]["eyebrows/eyebrows-trans:down|up"]
-            .as_f64().unwrap_or_default().clamp(0., 0.42) as f32 * 0.26,
+        brow_lift,
         scale: Vec3::new(
             (point(7565).x - top.x).abs() * 1.04,
             top.y - center.y,
@@ -917,20 +962,40 @@ pub(super) fn build(coords: &[[f32; 3]], p: &Value, faces: &[u32], goggles: bool
         .unwrap_or("#482919");
     // The tapered sweep leaves short roots exposed at the part and ears.
     // Keep them in the same hue as the dyed hair, including silver shades.
+    let banded = p["hat"].as_str().is_some_and(crate::native_wardrobe::millinery::is_band);
     let tints: &[&str] = if single_shell {
         &["#ffffff"]
     } else if style == "wisps" {
         // All four groups are exposed locks, including the usual cap group.
         &["#ebe9e5", "#e1dfdf", "#ffffff", "#f2eee8"]
+    } else if style == "curtains" && banded {
+        // The ribbon presses the side locks level with the lining. Match
+        // the exposed roots to the shaded lock instead of painting a dark
+        // horizontal stripe through copper, blond or silver hair.
+        &["#decbbf", "#dfccc0", "#ffffff", "#f2e2d5"]
     } else if matches!(style, "temple" | "tousled" | "undercut") {
         &["#c2c0bf", "#e1dfdf", "#ffffff", "#f2eee8"]
     } else {
         &["#916f60", "#dfccc0", "#ffffff", "#f2e2d5"]
     };
+    // Cameo exposes a broad area of the lining at the temple. As the dye
+    // approaches silver, fade the warm root shadow into a neutral shade.
+    let cameo_root = if style == "cameo" {
+        let light = crate::ara::rgb(color).into_iter().fold(1., f32::min);
+        let blend = ((light - 0.35) / 0.40).clamp(0., 1.);
+        let shade = |base: f32| (base + blend * (212. - base)).round() as u8;
+        // Open bands flatten the roots into the swept locks. Soften the
+        // contrast where the lining shows through under the rolled edge.
+        let [r, g, b] = if banded { [200., 178., 164.] } else { [145., 111., 96.] };
+        Some(format!("#{:02x}{:02x}{:02x}", shade(r), shade(g), shade(b)))
+    } else {
+        None
+    };
     let mut parts: Vec<_> = tints
         .iter()
         .enumerate()
         .map(|(i, tint)| {
+            let tint = if i == 0 { cameo_root.as_deref().unwrap_or(tint) } else { tint };
             let color = multiply_colors(color, tint);
             NativePart {
                 name: format!("hair:sculpt_{style}_{i}"),
@@ -948,7 +1013,14 @@ pub(super) fn build(coords: &[[f32; 3]], p: &Value, faces: &[u32], goggles: bool
         })
         .collect();
     if !single_shell && !matches!(style, "mohawk" | "rim" | "tuft" | "wisps") {
-        head.cap(&mut parts[0], style, coords, faces);
+        let raised_arch = if style == "cascade"
+            || (head.sides == 6 && plush && matches!(style, "cameo" | "curtains"))
+        {
+            height * 0.43
+        } else {
+            0.
+        };
+        head.cap(&mut parts[0], style, coords, faces, raised_arch);
     }
     match style {
         "bob01" | "bob02" => head.bob_shell(&mut parts[0], style == "bob02"),
@@ -978,7 +1050,7 @@ pub(super) fn build(coords: &[[f32; 3]], p: &Value, faces: &[u32], goggles: bool
         "mullet" | "mane" | "straight" | "bevel" | "locs" | "twists" => {
             head.lengths(&mut parts, style)
         }
-        "rolls" | "gibson" | "beehive" | "slick" => head.dressed(&mut parts, style),
+        "rolls" | "gibson" | "beehive" | "slick" => head.dressed(&mut parts, style, height),
         "disco" => head.disco_curls(&mut parts),
         "sidepony" | "rope" => head.tail(&mut parts, style == "rope"),
         _ => head.tied(&mut parts, style, goggles),
@@ -1078,7 +1150,15 @@ pub(super) fn set_motion(parts: &mut [NativePart], p: &Value) {
 
 impl Head {
     fn comb(&self, parts: &mut [NativePart], target: Vec3, twin: bool, bangs: bool) {
-        self.comb_roots(parts, target, twin, |a| if bangs { 0.15 * a.cos().max(0.) } else { 0. });
+        self.comb_roots(parts, target, twin, |a| {
+            if bangs {
+                0.15 * a.cos().max(0.)
+            } else {
+                // Sweep only the pair of exposed roots over the outer arches.
+                // Keep the centre hairline and the ties in their original positions.
+                self.brow_lift * (1. - ((a.cos() - 0.707) / 0.13).powi(2)).max(0.)
+            }
+        });
     }
 
     fn comb_roots(&self, parts: &mut [NativePart], target: Vec3, twin: bool, tuck: impl Fn(f32) -> f32) {

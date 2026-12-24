@@ -71,6 +71,7 @@ pub struct NativeRig {
     knit_collar: Option<[usize; 3]>,
     blazer_hips: Option<[usize; 3]>,
     rolled_cuffs: bool,
+    open_blouse: bool,
     cuff_bends: Option<[f32; 2]>,
     glance_hand_turn: Option<f32>,
     knit_front: Option<([usize; 2], f32)>,
@@ -446,6 +447,7 @@ impl NativeRig {
             knit_collar: None,
             blazer_hips: None,
             rolled_cuffs: false,
+            open_blouse: false,
             cuff_bends: None,
             glance_hand_turn: None,
             knit_front: None,
@@ -627,10 +629,14 @@ impl NativeRig {
         let camp = wearing("open_cardigan_0") || wearing("engineer_coat_0");
         let crew = wearing("linen_overshirt_0") && wearing("crew_tee_0");
         let denim = wearing("festival_denim_0");
-        if denim || crew || (wearing("engineer_coat_0") && wearing("camp_shirt_1")) {
+        if denim || crew || (camp && wearing("camp_shirt_1")) {
             self.fit_high_collar();
         }
-        self.glance_hand_turn = if wearing("open_cardigan_0") || crew {
+        let inset = wearing("open_cardigan_1") || wearing("linen_overshirt_1");
+        self.glance_hand_turn = if inset {
+            // Keep the turning wrist inside the fitted sleeve during the glance.
+            Some(0.40)
+        } else if wearing("open_cardigan_0") || crew {
             Some(0.70)
         } else if denim || (camp && wearing("camp_shirt_1")) {
             // A full-length cuff leaves less room to turn the wrist.
@@ -709,6 +715,24 @@ impl NativeRig {
     /// Transfers base-mesh weights to a fitted part through its three
     /// barycentric base references. Parts with no references receive the root.
     pub fn skin_part(&self, part: &NativePart) -> (Vec<[u16; 4]>, Vec<[f32; 4]>) {
+        // These imported waves are bound to the scalp even at the tips.
+        // Blend into the chest across the nape so turns cannot sweep the
+        // hanging section through the sleeves.
+        if part.name == "custom:h002-c1-hair" {
+            let bone = |names: [&str; 2]| self.bones.iter().position(|b| names.contains(&b.name.as_str()));
+            if let (Some(head), Some(neck), Some(chest)) = (
+                bone(["Head", "head"]), bone(["Neck", "neck01"]), bone(["Spine2", "spine02"]),
+            ) {
+                let top = self.bones[head].head.y;
+                let span = (top - self.bones[neck].head.y).max(0.06);
+                return part.positions.iter().map(|&[_, y, _]| {
+                    let t = ((top + 0.035 - y) / (span + 0.045)).clamp(0., 1.);
+                    let t = t * t * (3. - 2. * t);
+                    ([head as u16, neck as u16, chest as u16, 0],
+                     [(1. - t).powi(2), 2. * t * (1. - t), t * t, 0.])
+                }).unzip();
+            }
+        }
         if let Some(skin) = self.suit_skin.get(&part.name)
             && skin.0.len() == part.positions.len()
         {
@@ -1048,6 +1072,7 @@ impl NativeRig {
     // Measure the sweater once in the neutral pose. Reuse its front depth
     // for folded-arm gestures instead of testing the garment mesh each frame.
     pub(crate) fn fit_pullover(&mut self, cloth: &NativePart, jacket: Option<&NativePart>) {
+        self.open_blouse = cloth.name == "gallery_blouse_0";
         if matches!(cloth.name.as_str(), "scholar_knit_0" | "links_knit_0" | "cricket_knit_0") {
             self.knit_collar = self.collar_joints();
         }
@@ -1154,11 +1179,12 @@ impl NativeRig {
         }
         let collar = match clip {
             "ual1:Idle_LookAround_Loop" => self.glance_joints,
+            "jump" | "ual1:Idle_Tired_Loop" | "ual1:Kick" | "ual2:OverhandThrow" if self.open_blouse => self.glance_joints,
             "ual1:Kick" => self.knit_collar,
             _ => None,
         };
         if let Some(joints) = collar {
-            self.clear_collar(&mut pose, joints, clip == "ual1:Kick");
+            self.clear_collar(&mut pose, joints, clip == "ual1:Kick" && !self.open_blouse);
         }
         if clip == "ual1:Idle_LookAround_Loop"
             && let Some(turn_fraction) = self.glance_hand_turn
@@ -1299,13 +1325,22 @@ impl NativeRig {
             }
         }
         if let Some((torso, depth)) = self.knit_front
-            && matches!(clip, "cry" | "laugh" | "jump" | "ual1:Idle_Paper"
+            && ((self.open_blouse && clip == "jump_air") || matches!(clip, "cry" | "laugh" | "jump" | "ual1:Idle_Paper"
                 | "ual1:Idle_Tired_Loop" | "ual1:Kick" | "ual2:OverhandThrow"
                 | "ual2:Idle_FoldArms_Loop" | "push"
-                | "pick_up" | "ual2:Farm_PlantSeed")
+                | "pick_up" | "ual2:Farm_PlantSeed"))
         {
-            let tucked = clip == "ual2:Idle_FoldArms_Loop" && self.rolled_cuffs;
-            self.clear_pullover(&mut pose, torso, depth, tucked);
+            let tucked = clip == "ual2:Idle_FoldArms_Loop" && self.rolled_cuffs && !self.open_blouse;
+            let ease = if self.open_blouse && clip == "jump_air" { 0.08 } else { 0. };
+            self.clear_pullover(&mut pose, torso, depth + ease, tucked);
+            if self.open_blouse && clip == "ual2:Idle_FoldArms_Loop"
+                && let Some([_, elbow, _]) = self.coat_arms[1]
+            {
+                // Stack the watch above the opposite wrist.
+                let pivot = pose[elbow].transform_point3(self.bones[elbow].head);
+                let turn = Quat::from_rotation_z(-0.16);
+                self.move_branch(&mut pose, elbow, Mat4::from_rotation_translation(turn, pivot - turn * pivot));
+            }
             // A turned-up cuff exposes the shin under the hanging sleeve
             // as the torso slumps. Leave a small gap on either side.
             if clip == "ual1:Idle_Tired_Loop" && self.limit_kick && !self.rolled_cuffs && self.wide_legs.is_none() {
@@ -1355,8 +1390,15 @@ impl NativeRig {
                 | "ual1:Drink" | "ual1:Idle_LookAround_Loop" | "ual2:OverhandThrow"
                 | "ual2:Farm_PlantSeed" | "push")
         {
+            // The folded Gallery cuff sits closer to the upper arm.
+            // Leave space for the forearm as the hand reaches the temple.
+            let limit = if self.open_blouse && clip == "ual1:Idle_LookAround_Loop" {
+                1.26
+            } else {
+                1.43
+            };
             for &joints in self.coat_arms.iter().flatten() {
-                self.ease_bend(&mut pose, joints, 1.43);
+                self.ease_bend(&mut pose, joints, limit);
             }
         }
         if matches!(

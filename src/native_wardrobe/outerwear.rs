@@ -169,7 +169,7 @@ pub(crate) fn linen_collar(band: f32, y: f32) -> f32 {
     (band - inner).min(outer - band).min(6.36 - y + 0.20 * band)
 }
 
-pub(super) fn cut(bake: &Bake, id: &str) -> Option<Vec<Template>> {
+pub(super) fn cut(bake: &Bake, id: &str, inset_sleeves: bool) -> Option<Vec<Template>> {
     let Some(c) = design(id) else {
         return separates::cut(bake, id);
     };
@@ -259,7 +259,7 @@ pub(super) fn cut(bake: &Bake, id: &str) -> Option<Vec<Template>> {
             *x += normal * x.signum();
         }
     }
-    if long_sleeves(id) {
+    if inset_sleeves {
         // The folded outer sleeve overlaps a slimmer inset. Keep its
         // forearm anchors so elbow flexion and wrist turns remain independent
         // of the upper sleeve. The cut follows the slanted upper arm.

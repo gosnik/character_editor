@@ -63,6 +63,9 @@ pub(super) fn fit<'a>(
     measure(&body.positions);
     for locks in hair {
         let cap = locks.material["studioFibre"] == "cap";
+        let cameo = !cap && locks.name.starts_with("hair:sculpt_cameo_");
+        let layered = !cap && (locks.name.starts_with("hair:sculpt_curtains_")
+            || locks.name.starts_with("hair:sculpt_cameo_"));
         // On the reduced mesh a broad wave can span the rolled hem
         // between two rings. Reserve room behind the ears for that chord.
         let broad_wave = f.sides < 48 && !cap && locks.name.starts_with("hair:sculpt_mane_");
@@ -73,10 +76,15 @@ pub(super) fn fit<'a>(
             let a = p.x.atan2(p.z);
             let height = p.y - line(a);
             let dy = height.abs();
+            // Give the swept layers a longer transition at the nape. A
+            // sudden release makes the entire back flare at one height.
+            // Keep the forehead and the ribbon contact strip unchanged.
+            let back = if layered { ((0.65 - a.cos()) / 0.65).clamp(0., 1.) } else { 0. };
+            let back = back * back * (3. - 2. * back);
             let t = if height > 0. {
                 ((size + 1.4 - dy) / 1.02).clamp(0., 1.)
             } else {
-                ((size + 0.82 - dy) / 0.52).clamp(0., 1.)
+                ((size + 0.82 + 0.30 * back - dy) / (0.52 + 0.50 * back)).clamp(0., 1.)
             };
             let r = p.x.hypot(p.z);
             // Keep depth between neighbouring locks instead of projecting
@@ -94,7 +102,18 @@ pub(super) fn fit<'a>(
             };
             let ear = below * below * (3. - 2. * below) * a.sin().powi(4);
             let ease = if broad_wave { 0.32 } else { 1. };
-            let limit = 0.924 + ease * nape(a) - 0.20 * p.y.clamp(0., 1.).powi(3)
+            // Let the lock ridges emerge above the lining just below the
+            // rolled hem, rather than disappearing behind the smooth cap.
+            let below_band = ((-height - size - 0.065) / 0.42).clamp(0., 1.);
+            let ridge = 0.085 * back * below_band * below_band * (3. - 2. * below_band);
+            // Below the ribbon the swept locks should cover their lining.
+            // Let the ridges round out over the ear as the band releases,
+            // leaving the edge in contact and the part untouched.
+            let temple = if cameo {
+                let free = ((-height - size - 0.04) / 0.24).clamp(0., 1.);
+                0.11 * free * free * (3. - 2. * free) * a.sin().powi(4)
+            } else { 0. };
+            let limit = 0.924 + ridge + temple + ease * nape(a) - 0.20 * p.y.clamp(0., 1.).powi(3)
                 + 0.22 * release * release * (3. - 2. * release) + 0.055 * ear;
             let excess = (r - limit + 0.14).max(0.);
             // The cap is a fitted surface. Only loose fibres need the

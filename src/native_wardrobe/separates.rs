@@ -397,7 +397,9 @@ pub(super) fn turn_cuffs(
     part: &mut NativePart,
     pattern: &[[f32; 3]],
     length: f32,
+    loafers: bool,
 ) -> Result<(), String> {
+    let soft_break = loafers && part.name == "country_slacks_0";
     if pattern.len() != part.positions.len() {
         return Err(format!("Missing trouser pattern for {}", part.name));
     }
@@ -426,6 +428,7 @@ pub(super) fn turn_cuffs(
         "stove_jeans_0" => 0.25,
         "ledger_pants_0" => 0.27,
         "mill_pants_0" => 0.30,
+        "ranch_jeans_0" if length < 6. => 0.26,
         "ranch_jeans_0" => 0.36,
         "dance_slacks_0" => 0.42,
         "bell_bottoms_0" => 0.27,
@@ -474,10 +477,41 @@ pub(super) fn turn_cuffs(
                 "ranch_jeans_0" | "mill_pants_0" | "ledger_pants_0" if length < 7. => 0.09,
                 "pedal_pushers_0" => 0.095,
                 "culottes_0" => 0.37,
+                "country_slacks_0" if soft_break => {
+                    // Let the back fall over the heel. The toe turns up
+                    // towards the front of the cuff at heel strike.
+                    let front = ((p.z - center.z + 0.44) / 1.28).clamp(0., 1.);
+                    0.38 - 0.105 * front * front * (3. - 2. * front)
+                }
                 "country_slacks_0" => 0.26,
                 _ => 0.2,
             };
             part.positions[a as usize] = (p + axis * (drop - level * 0.97)).to_array();
+        }
+        if soft_break {
+            // The cloth buckles on the instep in two opposing diagonal
+            // folds. Shape the existing shin courses without detaching
+            // the rolled edge or changing their leg bindings.
+            for (i, p) in part.positions.iter_mut().take(pattern.len()).enumerate() {
+                if sign * pattern[i][0] <= 0. || prev.contains_key(&(i as u32)) {
+                    continue;
+                }
+                let delta = Vec3::from(*p) - center;
+                let up = -delta.dot(axis);
+                if !(-0.1..1.95).contains(&up) {
+                    continue;
+                }
+                let radial = (delta + axis * up).normalize_or_zero();
+                let outside = sign * radial.x;
+                let front = (0.5 + 0.5 * radial.z).clamp(0., 1.);
+                let fold = |level: f32, span: f32| {
+                    (1. - ((up - level) / span).powi(2)).max(0.).powi(2)
+                };
+                let lower = fold(0.32 + 0.26 * outside + 0.06 * sign, 0.52);
+                let upper = fold(1.03 - 0.32 * outside, 0.56);
+                let fullness = (0.13 + 0.105 * front) * lower + 0.125 * front * upper;
+                *p = (Vec3::from(*p) + radial * fullness + axis * (0.14 * lower)).to_array();
+            }
         }
         for (height, thickness) in [
             (0.03, 0.048),
@@ -617,6 +651,12 @@ pub(super) fn drape_legs(part: &mut NativePart, pattern: &[[f32; 3]], length: f3
                 scale = scale.max(1. + 0.08 * ((down - 3.8) / 0.85).clamp(0., 1.));
             }
             let mut offset = delta * scale;
+            if id == "ranch_jeans" && length < 6. {
+                // Draw the boot cut back in below the knee. Keep the depth
+                // over the moving calf and taper only the side seams.
+                let shin = ((down - 4.05) / 1.45).clamp(0., 1.);
+                offset.x *= 1. - 0.16 * shin * shin * (3. - 2. * shin);
+            }
             if work_trouser && length < 7. {
                 // The boot shaft leans back towards the heel. Ease the rear
                 // fold over its collar without flaring the front at the shin.

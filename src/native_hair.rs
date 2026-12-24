@@ -472,6 +472,38 @@ impl HairCollider {
         Ok(Self { triangles, grid, collar })
     }
 
+    // Long waves hang down the back. Bend the locks together around the
+    // assembled shoulders before resolving individual surface contacts.
+    // The ordinary nearest-face solver cannot choose which side of a
+    // sleeve a whole lock belongs on once it passes through the arm.
+    pub(crate) fn drape_waves(&self, hair: &mut NativePart, head: f32) {
+        let mut back = [0.0_f32; 32];
+        for triangle in &self.triangles {
+            for p in [triangle.a, triangle.b, triangle.c] {
+                if (head - 6.5..head - 0.65).contains(&p.y) {
+                    let i = ((p.x.abs() * 5.) as usize).min(back.len() - 1);
+                    back[i] = back[i].min(p.z);
+                }
+            }
+        }
+        // Smooth the rear outline across the shoulder seam. Allow some
+        // lateral travel when the arm swings behind the torso.
+        let profile: [f32; 32] = std::array::from_fn(|i| {
+            back.iter().enumerate().map(|(j, &z)| {
+                z + 0.012 * (i.abs_diff(j) as f32).powi(2)
+            }).fold(0., f32::min)
+        });
+        for [x, y, z] in &mut hair.positions {
+            let weight = fade((head + 0.30 - *y) / 1.65);
+            if weight == 0. { continue; }
+            let u = (x.abs() * 5.).min(30.99);
+            let i = u as usize;
+            let surface = profile[i] + u.fract() * (profile[i + 1] - profile[i]);
+            let target = surface - 0.42 + 0.46 * *z;
+            *z += weight * (target - *z).min(0.);
+        }
+    }
+
     pub(crate) fn fit(&self, hair: &mut NativePart, braid_front: Option<f32>) -> Result<HairFitStats, String> {
         let triangles = &self.triangles;
         let grid = &self.grid;
@@ -1029,6 +1061,46 @@ pub(crate) fn sweep_parted_locks(parts: &mut [NativePart], style: &str) {
                 let (sn, cs) = (x.signum() * 0.345 * weight).sin_cos();
                 (*x, *z) = (*x * cs + *z * sn, *z * cs - *x * sn);
             }
+        }
+    }
+}
+
+/// Curve the lower fringe around the fitted brow ridge. The horizontal
+/// distance to the head axis changes little along the arch, even where a
+/// straight depth offset would widen the entire temple. Keep a gradient
+/// through the strands so the inside and outside do not collapse together.
+pub(crate) fn clear_brows(parts: &mut [NativePart]) {
+    let Some(brows) = parts.iter().find(|p| p.name == "Eyebrows") else { return };
+    let mut radius = 0_f32;
+    let mut top = f32::NEG_INFINITY;
+    let mut bottom = f32::INFINITY;
+    for &[x, y, z] in &brows.positions {
+        radius = radius.max((x * x + z * z).sqrt());
+        top = top.max(y);
+        bottom = bottom.min(y);
+    }
+    if radius <= 0. || !radius.is_finite() { return; }
+    for part in parts {
+        let name = part.name.as_str();
+        if name != "Hair" && !(name.starts_with("hair:sculpt_") && !name.ends_with("_0")) {
+            continue;
+        }
+        for [x, y, z] in &mut part.positions {
+            // The stock cap has long triangles spanning the upper brow.
+            // Carry the clearance over their upper corners as well.
+            let extra = if name == "Hair" { 0.14 } else { 0. };
+            let height = ((*y - top) / radius - extra).max((bottom - *y) / radius);
+            if height >= 0.30 || *z <= 0.11 * radius { continue; }
+            let distance = (*x * *x + *z * *z).sqrt();
+            let gap = 1.069 - distance / radius;
+            if !(0.0..0.52).contains(&gap) { continue; }
+            let weight = fade((0.30 - height) / 0.23)
+                * fade((*z / radius - 0.11) / 0.23)
+                * fade((0.52 - gap) / 0.18);
+            let shift = (radius * (0.87 * gap).min(0.295)).min(MAX_HAIR_CORRECTION);
+            let scale = 1. + weight * shift / distance;
+            *x *= scale;
+            *z *= scale;
         }
     }
 }

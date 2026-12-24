@@ -149,7 +149,12 @@ impl Head {
     pub(super) fn layered(&self, parts: &mut [NativePart], style: &str) {
         let feather = style == "feather";
         let curtains = matches!(style, "curtains" | "mane");
+        let mut starts = [0; 3];
         for i in 0..26 {
+            if style == "curtains" && i == 2 {
+                // Pin the two temple guards beside the eyebrows.
+                starts = std::array::from_fn(|j| parts[j + 1].positions.len());
+            }
             let side = if i % 2 == 0 { 1. } else { -1. };
             let u = (i / 2) as f32 / 12.;
             let a = 0.74 + 2.4 * u;
@@ -177,6 +182,11 @@ impl Head {
                 }
                 (p, 0.155 * (1. - 0.96 * t.powi(5)))
             });
+        }
+        if style == "curtains" {
+            // Only the lower side and back layers swing. The parted fringe
+            // added below must stay fixed against the brow and hairline.
+            mark_free(parts, &starts);
         }
         match style {
             "pomp" => {
@@ -234,7 +244,14 @@ impl Head {
                         self.lock(&mut parts[1 + i % 3], 24, |t| {
                             let arch = (PI * t).sin();
                             let a = side * (0.07 + 0.98 * t.powf(1.24) + 0.57 * u * t);
-                            let theta = 0.82 - 0.78 * u + (0.85 + 0.78 * u) * t;
+                            // Follow the lifted outer brow with the lowest bank.
+                            // Leave the part, crown and free ends where they were.
+                            let brow = if style == "curtains" {
+                                let arch = (1. - ((t - 0.39) / 0.30).powi(2)).max(0.);
+                                self.brow_lift * arch * (1. - u).powi(2)
+                                    * (1.47 - self.width).max(0.)
+                            } else { 0. };
+                            let theta = 0.82 - 0.78 * u + (0.85 + 0.78 * u) * t - brow;
                             let mut p =
                                 scalp(a, theta) * (1. + self.width * (0.16 + 0.09 * u) * arch);
                             if feather {
@@ -243,7 +260,15 @@ impl Head {
                             } else {
                                 // Turn the parted fringe back into the cheek locks.
                                 // Keep the longer Mane layers on their wider arc.
-                                let flare = if style == "curtains" { 0.22 } else { 0.39 };
+                                let flare = if style == "curtains" {
+                                    // Comb the bulky ends in towards the ear below
+                                    // the ribbon, clear of the outer brow.
+                                    let turn = ((t - 0.34) / 0.36).clamp(0., 1.);
+                                    let outer = (1. - ((t - 0.52) / 0.22).powi(2)).max(0.);
+                                    let arch = self.brow_lift * outer * (1. - u).powi(2)
+                                        * (1. - self.width).max(0.);
+                                    0.22 - 0.12 * turn * turn * (3. - 2. * turn) + arch
+                                } else { 0.39 };
                                 p.x += side * (flare * arch + 0.02 * t);
                                 p.y -= 0.11 * t;
                             }
@@ -419,7 +444,7 @@ impl Head {
             // Graduate above the shoulder, keeping the outer hem intact.
             let shoulder = (1. - ((u - 0.44) / 0.33).powi(2)).max(0.);
             let trim = 0.135 * (1. - u).powi(5) + 0.235 * shoulder;
-            let length = 1.06 + 0.32 * back - 0.16 * outer + 0.105 * phase.sin()
+            let length = 1.02 + 0.31 * back - 0.13 * outer + 0.105 * phase.sin()
                 - (1. - outer) * trim;
             let flare = 0.43 + 0.15 * outer + 0.048 * phase.cos();
             self.lock(&mut parts[1 + i % 3], 44, |t| {
@@ -429,8 +454,11 @@ impl Head {
                 let turn = if tuck { 0.70 * (1. - u).powi(2) } else { 0. };
                 let angle = a + side * turn * gather * gather * (3. - 2. * gather);
                 let (sn, cs) = angle.sin_cos();
-                let wave = phase + side * TAU * (1.07 * t + 2.85 * t * t);
-                let radius = (0.115 + 0.052 * outer + 0.032 * (phase + 9. * t).cos())
+                // Alternate the pitch so neighbouring tips separate into ringlets.
+                let spring = t - 0.025 * t.powi(9);
+                let wave = phase + side * (if i % 4 < 2 { 1. } else { -1. }) * TAU * (1.19 * spring
+                    + (3.19 + 0.43 * phase.cos()) * spring * spring);
+                let radius = (0.115 + 0.068 * outer + 0.032 * (phase + 9. * t).cos())
                     * size * arc.sin().powi(3);
                 let reach = flare * (0.61 * arc.sin() + 0.42 * drop)
                     + 0.14 * (PI * drop).sin();
@@ -449,8 +477,14 @@ impl Head {
                 p.x += 0.33 * (1. - arc.sin()).powi(2);
                 p.y = arc.cos() * (0.945 + 0.065 * outer + 0.09 * arc.sin())
                     - length * drop + 0.068 * wave.sin() * arc.sin();
-                let r = (0.165 - 0.049 * outer + 0.021 * phase.cos()) * size;
-                (p, r * (1. - 0.94 * t.powi(6)))
+                let r = (0.155 - 0.060 * outer + 0.021 * phase.cos()) * size;
+                // Narrow the curl in the last turn, then roll the tip inward.
+                let tip = ((t - 0.80) / 0.20).clamp(0., 1.);
+                let roll = 0.075 * outer * tip * tip;
+                p.y += (0.17 - 0.045 * outer) * tip * tip;
+                p.x -= sn * roll;
+                p.z -= cs * roll;
+                (p, r * (1. - 0.85 * t.powi(9)))
             });
         }
         mark_free(parts, &[0; 3]);
@@ -469,17 +503,24 @@ impl Head {
                 };
                 let theta = 0.86 - 0.58 * u + (1.29 + 0.39 * u) * t;
                 let reach = 0.82 + 0.20 * (1. - (1. - t).powi(9))
-                    + (0.33 + 0.05 * u) * arc * size;
+                    + (0.18 + 0.015 * u) * arc * size;
                 let mut p = scalp(yaw, theta) * reach;
                 p.y += if long {
-                    (0.265 - 0.15 * u) * arc + 0.13 * (TAU * t).sin()
-                        + 0.12 * arc * phase.cos()
+                    (0.185 - 0.155 * u) * arc + 0.06 * (TAU * t).sin()
+                        + 0.064 * arc * phase.cos()
                 } else {
-                    0.18 * arc
+                    0.105 * arc
                 };
-                p.x += (if long { -1. } else { 1. }) * (0.43 * t * t + 0.153 * arc * phase.sin());
-                p.z += 0.155 * arc * phase.cos() - 0.35 * t.powi(3);
-                (p, (0.145 - 0.033 * u) * size * (1. - 0.96 * t.powi(5)))
+                // Each bank follows a different wave. Turn the face-framing
+                // lock toward the brow and let it coil outside the temple.
+                let side = if long { -1. } else { 1. };
+                let wave = TAU * (2.94 * t + 0.66 * u + if long { 0. } else { 0.33 });
+                let loop_size = (0.162 - 0.076 * u) * arc;
+                p.x += side * (0.30 * t * t + 0.115 * arc + loop_size * wave.sin());
+                p.y += (0.091 * (1. - u) * (wave + 0.62).sin() + 0.029) * arc;
+                p.z += loop_size * wave.cos() - 0.35 * t.powi(3);
+                p.y -= (0.086 - 0.066 * u) * arc * (0.5 + 0.5 * wave.cos());
+                (p, (0.093 - 0.013 * u) * size * (1. - 0.90 * t.powi(6)))
             });
         }
     }

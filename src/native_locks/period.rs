@@ -83,8 +83,18 @@ impl Head {
                     let yaw = 0.34 * (1. - t) + side * (2.38 * t - 0.12 * (1. - row));
                     let root = 0.85 - 0.84 * row;
                     let drop = if side < 0. { 0.14 } else { 0.065 };
+                    // The Full sweep already stands forward of the arch.
+                    // Turn the lower rows up on Natural and Sleek without
+                    // lifting either the part or the crown.
+                    let clearance = if self.width < 1. {
+                        (1. - self.width) * 1.55
+                    } else {
+                        (1.38 - self.width).max(0.)
+                    };
+                    let brow = (1. - ((t - 0.41) / 0.24).powi(2)).max(0.)
+                        * (1. - row).powi(4) * clearance;
                     let theta = root + (1.79 - root) * t
-                        + drop * (t * TAU).sin() - 0.16 * arc;
+                        + drop * (t * TAU).sin() - 0.16 * arc - self.brow_lift * brow;
                     let lift = (0.14 + 0.095 * row) * self.width * arc
                         + 0.044 * (TAU * t + 2.4 * row).sin() * arc;
                     let p = scalp(yaw, theta) * (1.04 + lift
@@ -430,21 +440,32 @@ impl Head {
                     let phase = 2.4 * i as f32;
                     self.lock(&mut parts[1 + i % 3], 24, |t| {
                         let crest = (PI * t).sin();
-                        let a = (s - 0.5) * 2.6 + 0.27 * (phase.sin() - t);
-                        let theta = 0.12 + t * (0.94 - 0.31 * row + 0.09 * phase.cos());
-                        let mut p = scalp(a, theta) * (1. + 0.16 * self.width * crest);
-                        p.x += 0.23 * (s - 0.62) * t + 0.11 * phase.sin() * crest;
-                        p.y += (0.22 + 0.08 * phase.sin()) * crest + 0.11 * t.powi(5);
-                        p.z += (0.15 + 0.08 * phase.cos()) * t;
-                        (p, (0.163 + 0.041 * crest) * (1. - 0.94 * t.powi(4)))
+                        // Lay the shorter rows across the seam of the longer
+                        // fringe. Stacking their lift at the same angle left
+                        // a window through to the lining above the forehead.
+                        let a = (s - 0.5) * 2.6 + 0.12 * phase.sin()
+                            + (0.16 * row - 0.30) * t;
+                        let theta = 0.12 + t * (1.025 - 0.20 * row + 0.07 * phase.cos());
+                        let mut p = scalp(a, theta) * (1. + 0.085 * self.width * crest);
+                        // Comb each side out from an off-centre part, then
+                        // turn the tips back up over the temples.
+                        let side = if s < 0.58 { -1. } else { 1. };
+                        let flick = t.powi(4);
+                        p.x += side * (0.24 * flick - 0.11 * (PI * t).sin())
+                            + 0.05 * phase.sin() * crest;
+                        p.y += (0.035 * row + 0.035 * phase.sin()) * crest
+                            + (0.018 + 0.28 * (s - 0.5).abs()) * t.powi(6);
+                        p.z += (0.17 + 0.045 * phase.cos()) * t - 0.055 * flick;
+                        (p, (0.135 + 0.025 * crest) * (1. - 0.94 * t.powi(4)))
                     });
                 }
                 for side in [-1., 1.] {
                     for i in 0..5 {
                         self.lock(&mut parts[1 + i % 3], 18, |t| {
                             let a = side * (0.88 + 0.12 * i as f32 + 0.39 * t);
-                            let theta = 0.53 + t * (1.17 + 0.12 * (i as f32 * 2.3).sin());
+                            let theta = 0.53 + t * (1.03 + 0.11 * (i as f32 * 2.3).sin());
                             let mut p = scalp(a, theta) * (1.04 + 0.085 * (PI * t).sin());
+                            p.x += side * 0.12 * t.powi(4);
                             p.z -= 0.17 * t * t;
                             (p, 0.148 * (1. - 0.95 * t.powi(5)))
                         });
@@ -477,7 +498,7 @@ impl Head {
         }
     }
 
-    pub(super) fn dressed(&self, parts: &mut [NativePart], style: &str) {
+    pub(super) fn dressed(&self, parts: &mut [NativePart], style: &str, brow_height: f32) {
         let high = style == "beehive";
         let wide = style == "gibson";
         let target = if high {
@@ -485,13 +506,24 @@ impl Head {
         } else {
             Vec3::new(0., 0.09, -1.)
         };
-        self.comb(parts, target, false, false);
+        if wide {
+            // The front roll covers the combed roots. Keep them above
+            // the outer ends of rounded brows as the arch rises.
+            self.comb_roots(parts, target, false, |a| {
+                (0.12 + self.brow_lift) * ((a.cos() - 0.1) / 0.38).clamp(0., 1.)
+            });
+        } else {
+            self.comb(parts, target, false, false);
+        }
         if matches!(style, "slick" | "rolls") {
             // Tuck a narrow strand under the combed roots along the hairline.
             for side in [-1., 1.] {
                 self.lock(&mut parts[1], 32, |t| {
                     let a = side * (2.08 * t - 0.09);
-                    let p = scalp(a, limit(a) - 0.128) * (1.035 - 0.13 * t.powi(7));
+                    // Follow a raised arch without moving the part or the nape.
+                    let arch = (1. - ((a.cos() - 0.70) / 0.28).powi(2)).max(0.);
+                    let theta = limit(a) - 0.128 - 0.32 * brow_height * arch;
+                    let p = scalp(a, theta) * (1.035 - 0.13 * t.powi(7));
                     (p, 0.098 * (1. - 0.8 * t.powi(8)))
                 });
             }
@@ -524,7 +556,10 @@ impl Head {
                 let angle = a + if wide { 0.75 * t } else { 1.87 * t };
                 let (sn, cs) = angle.sin_cos();
                 let p = if wide {
-                    let theta = limit(a) * (1. - t) + 0.12 * t;
+                    // Root the roll above the brow instead of running its
+                    // first rings through the arch at the temple.
+                    let temple = ((a.cos() - 0.10) / 0.38).clamp(0., 1.);
+                    let theta = (limit(a) - (0.22 + self.brow_lift) * temple) * (1. - t) + 0.12 * t;
                     scalp(angle, theta) * (0.92 + 0.43 * arc * self.width) + Vec3::Y * 0.27 * t
                 } else {
                     Vec3::new(sn, 0., cs) * (0.82 * (1. - t) + 0.37 * arc)
